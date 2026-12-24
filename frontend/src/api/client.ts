@@ -34,8 +34,22 @@ export interface SankeyLink {
   drivers: DriverItem[];
 }
 
+export interface UpwindCulprit {
+  name: string;
+  kind: "factory" | "fire" | string;
+  sector: string;
+  distance_km: number;
+  bearing: string;
+  inside_plume: boolean;
+  intensity_label: string;
+  latitude: number;
+  longitude: number;
+}
+
 export interface AttributionResponse {
   city: string;
+  resolution_tier?: "airshed_0.01deg" | "national_live_hybrid" | string;
+  hours_ago?: number;
   timestamp_utc: string;
   lat: number;
   lon: number;
@@ -53,6 +67,12 @@ export interface AttributionResponse {
   u_wind: number;
   v_wind: number;
   pblh_m: number;
+  repaired_stations_count?: number;
+  advisory?: {
+    health_impact?: string;
+    recommended_action?: string;
+  };
+  upwind_culprits?: UpwindCulprit[];
   sector_shares_ug: Record<string, number>;
   sector_shares_pct: Record<string, number>;
   error_bands: Record<string, ErrorBand>;
@@ -104,6 +124,7 @@ export interface HealthResponse {
     longitude: number;
     pm2_5_cleaned: number;
     c_regional_pred: number;
+    status?: "live" | "repaired" | string;
   }>;
   point_sources: Array<{
     id: string | number;
@@ -131,6 +152,8 @@ export interface IndiaStation {
   latitude: number;
   longitude: number;
   pm2_5: number | null;
+  pm2_5_repaired?: number | null;
+  status?: "live" | "repaired" | string;
   pm10: number | null;
   no2: number | null;
   so2: number | null;
@@ -160,6 +183,19 @@ export interface IndiaOverviewResponse {
   total_stations: number;
   total_cities: number;
   data_freshness_utc: string | null;
+  repaired_station_ids?: string[];
+  wind_grid?: {
+    lats?: number[];
+    lons?: number[];
+    u?: number[];
+    v?: number[];
+  };
+  cams_points?: Array<{
+    lat: number;
+    lon: number;
+    pm2_5: number;
+    dust: number;
+  }>;
   cities: IndiaCitySummary[];
   stations: IndiaStation[];
   point_sources: Array<{
@@ -196,6 +232,7 @@ export async function fetchAttribution(
   options?: {
     city?: string;
     timestamp?: string;
+    hours_ago?: number;
     mode?: "auto" | "live" | "historical";
   }
 ): Promise<AttributionResponse> {
@@ -205,6 +242,9 @@ export async function fetchAttribution(
   });
   if (options?.city) params.set("city", options.city);
   if (options?.timestamp) params.set("timestamp", options.timestamp);
+  if (options?.hours_ago != null && options.hours_ago > 0) {
+    params.set("hours_ago", String(options.hours_ago));
+  }
   if (options?.mode) params.set("mode", options.mode);
   const res = await fetch(`${API_BASE}/api/attribute?${params.toString()}`);
   if (!res.ok) throw new Error(`/api/attribute failed (${res.status})`);

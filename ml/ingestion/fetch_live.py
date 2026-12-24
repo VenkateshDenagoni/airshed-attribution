@@ -22,6 +22,7 @@ DEFAULT_CACHE_PATH = ROOT_DIR / "data" / "cache.sqlite"
 
 CPCB_LIVE_URL = "https://airquality.cpcb.gov.in/caaqms/iit_rss_feed_with_coordinates"
 OPENMETEO_FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+OPENMETEO_AQ_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
 OPENMETEO_ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
 FIRMS_PUBLIC_VIIRS_7D_URL = (
     "https://firms.modaps.eosdis.nasa.gov/data/active_fire/noaa-20-viirs-c2/csv/"
@@ -46,11 +47,82 @@ class SQLiteTTLCache:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS live_station_history (
+                    station_key TEXT NOT NULL,
+                    city TEXT,
+                    ts_epoch REAL NOT NULL,
+                    timestamp_utc TEXT NOT NULL,
+                    pm2_5 REAL,
+                    pm10 REAL,
+                    no2 REAL,
+                    so2 REAL,
+                    PRIMARY KEY (station_key, timestamp_utc)
+                )
+                """
+            )
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path)
         conn.execute("PRAGMA journal_mode=WAL;")
         return conn
+
+    def record_live_history(self, stations: list[dict[str, Any]], keep_hours: int = 72) -> int:
+        """Persist incoming live CPCB station ticks into a rolling SQLite history buffer."""
+        now_ts = datetime.now(UTC).timestamp()
+        cutoff = now_ts - keep_hours * 3600.0
+        rows = []
+        for s in stations:
+            key = str(s.get("station_id") or s.get("station_name") or "").strip()
+            ts_iso = s.get("timestamp_utc")
+            if not key or not ts_iso:
+                continue
+            rows.append(
+                (
+                    key,
+                    str(s.get("city") or ""),
+                    now_ts,
+                    str(ts_iso),
+                    s.get("pm2_5"),
+                    s.get("pm10"),
+                    s.get("no2"),
+                    s.get("so2"),
+                )
+            )
+        if not rows:
+            return 0
+        with self._connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO live_station_history
+                    (station_key, city, ts_epoch, timestamp_utc, pm2_5, pm10, no2, so2)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(station_key, timestamp_utc) DO UPDATE SET
+                    pm2_5 = excluded.pm2_5,
+                    pm10 = excluded.pm10,
+                    no2 = excluded.no2,
+                    so2 = excluded.so2,
+                    ts_epoch = excluded.ts_epoch
+                """,
+                rows,
+            )
+            conn.execute("DELETE FROM live_station_history WHERE ts_epoch < ?", (cutoff,))
+        return len(rows)
+
+    def get_recent_station_history(self, station_keys: list[str], hours: int = 24) -> pd.DataFrame:
+        """Return rolling SQLite live history rows for the requested stations."""
+        if not station_keys:
+            return pd.DataFrame()
+        cutoff = datetime.now(UTC).timestamp() - hours * 3600.0
+        placeholders = ",".join("?" for _ in station_keys)
+        sql = (
+            f"SELECT station_key, city, ts_epoch, timestamp_utc, pm2_5, pm10, no2, so2 "
+            f"FROM live_station_history WHERE ts_epoch >= ? AND station_key IN ({placeholders}) "
+            "ORDER BY timestamp_utc ASC"
+        )
+        with self._connect() as conn:
+            return pd.read_sql_query(sql, conn, params=[cutoff, *station_keys])
 
     def get(self, key: str, ttl_seconds: int | None = None) -> Any | None:
         ttl = self.default_ttl_seconds if ttl_seconds is None else ttl_seconds
@@ -175,6 +247,7 @@ async def fetch_live_cpcb_all_india(
                 )
 
     ttl_cache.set(cache_key, stations)
+    ttl_cache.record_live_history(stations)
     return stations
 
 
@@ -294,6 +367,219 @@ async def fetch_openmeteo_spatial_grid(
     }
     ttl_cache.set(cache_key, summary)
     return summary
+
+
+async def fetch_openmeteo_past_winds(
+    lat: float,
+    lon: float,
+    past_days: int = 1,
+    cache: SQLiteTTLCache | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch trailing 24-48h hourly Open-Meteo winds & PBLH at any coordinate in India."""
+    ttl_cache = cache or SQLiteTTLCache()
+    cache_key = f"openmeteo_past_winds:{lat:.2f}:{lon:.2f}:{past_days}"
+    cached = ttl_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    params = {
+        "latitude": round(lat, 3),
+        "longitude": round(lon, 3),
+        "past_days": past_days,
+        "forecast_days": 1,
+        "hourly": (
+            "temperature_2m,relative_humidity_2m,precipitation,"
+            "wind_speed_10m,wind_direction_10m,boundary_layer_height"
+        ),
+        "wind_speed_unit": "ms",
+        "timezone": "UTC",
+    }
+    async with httpx.AsyncClient(headers={"User-Agent": "airshed-attribution/0.1"}) as client:
+        text = await _get_text_with_retry(client, OPENMETEO_FORECAST_URL, params=params)
+    h = json.loads(text).get("hourly", {})
+    times = h.get("time", [])
+    now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M")
+
+    series: list[dict[str, Any]] = []
+    ws_arr = h.get("wind_speed_10m", [])
+    wd_arr = h.get("wind_direction_10m", [])
+    pb_arr = h.get("boundary_layer_height", [])
+    t_arr = h.get("temperature_2m", [])
+    rh_arr = h.get("relative_humidity_2m", [])
+    pr_arr = h.get("precipitation", [])
+
+    for idx, ts in enumerate(times):
+        if str(ts) > now_iso:
+            break
+        ws = float(ws_arr[idx] if idx < len(ws_arr) and ws_arr[idx] is not None else 1.5)
+        wd = float(wd_arr[idx] if idx < len(wd_arr) and wd_arr[idx] is not None else 180.0)
+        rad = np.deg2rad(wd)
+        series.append(
+            {
+                "timestamp_utc": f"{ts}:00+00:00",
+                "u_wind": float(-ws * np.sin(rad)),
+                "v_wind": float(-ws * np.cos(rad)),
+                "wind_speed_10m": ws,
+                "pblh_m": float(pb_arr[idx] if idx < len(pb_arr) and pb_arr[idx] is not None else 480.0),
+                "temperature_2m": float(t_arr[idx] if idx < len(t_arr) and t_arr[idx] is not None else 26.0),
+                "relative_humidity_2m": float(rh_arr[idx] if idx < len(rh_arr) and rh_arr[idx] is not None else 60.0),
+                "precipitation": float(pr_arr[idx] if idx < len(pr_arr) and pr_arr[idx] is not None else 0.0),
+            }
+        )
+    series = series[-28:]
+    ttl_cache.set(cache_key, series)
+    return series
+
+
+async def fetch_openmeteo_air_quality(
+    lat: float,
+    lon: float,
+    past_days: int = 1,
+    cache: SQLiteTTLCache | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch free CAMS hourly PM2.5, dust, NO2, and SO2 at any coordinate (no API key)."""
+    ttl_cache = cache or SQLiteTTLCache()
+    cache_key = f"openmeteo_aq:{lat:.2f}:{lon:.2f}:{past_days}"
+    cached = ttl_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    params = {
+        "latitude": round(lat, 3),
+        "longitude": round(lon, 3),
+        "past_days": past_days,
+        "forecast_days": 1,
+        "hourly": "pm2_5,dust,nitrogen_dioxide,sulphur_dioxide",
+        "timezone": "UTC",
+    }
+    async with httpx.AsyncClient(headers={"User-Agent": "airshed-attribution/0.1"}) as client:
+        text = await _get_text_with_retry(client, OPENMETEO_AQ_URL, params=params)
+    h = json.loads(text).get("hourly", {})
+    times = h.get("time", [])
+    now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M")
+
+    pm_arr = h.get("pm2_5", [])
+    du_arr = h.get("dust", [])
+    no_arr = h.get("nitrogen_dioxide", [])
+    so_arr = h.get("sulphur_dioxide", [])
+
+    rows: list[dict[str, Any]] = []
+    for idx, ts in enumerate(times):
+        if str(ts) > now_iso:
+            break
+        rows.append(
+            {
+                "timestamp_utc": f"{ts}:00+00:00",
+                "pm2_5": float(pm_arr[idx] if idx < len(pm_arr) and pm_arr[idx] is not None else 25.0),
+                "dust": float(du_arr[idx] if idx < len(du_arr) and du_arr[idx] is not None else 5.0),
+                "no2": float(no_arr[idx] if idx < len(no_arr) and no_arr[idx] is not None else 12.0),
+                "so2": float(so_arr[idx] if idx < len(so_arr) and so_arr[idx] is not None else 6.0),
+            }
+        )
+    rows = rows[-28:]
+    ttl_cache.set(cache_key, rows)
+    return rows
+
+
+async def fetch_india_wind_and_cams_grid(
+    cache: SQLiteTTLCache | None = None,
+    force_refresh: bool = False,
+) -> dict[str, Any]:
+    """Fetch 6x6 gridded live wind (u, v) and CAMS (pm2_5, dust) over India in 2 batch requests."""
+    ttl_cache = cache or SQLiteTTLCache()
+    cache_key = "india_env_grid:6x6"
+    if not force_refresh:
+        cached = ttl_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+    lats = np.round(np.linspace(8.0, 34.5, 6), 2).tolist()
+    lons = np.round(np.linspace(69.0, 95.0, 6), 2).tolist()
+    pt_lats = [la for la in lats for _ in lons]
+    pt_lons = [lo for _ in lats for lo in lons]
+    lats_str = ",".join(str(v) for v in pt_lats)
+    lons_str = ",".join(str(v) for v in pt_lons)
+
+    now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:00")
+
+    async with httpx.AsyncClient(headers={"User-Agent": "airshed-attribution/0.1"}) as client:
+        w_text, aq_text = await asyncio_gather_text(client, lats_str, lons_str)
+
+    w_items = json.loads(w_text)
+    aq_items = json.loads(aq_text)
+    if isinstance(w_items, dict):
+        w_items = [w_items]
+    if isinstance(aq_items, dict):
+        aq_items = [aq_items]
+
+    u_vals: list[float] = []
+    v_vals: list[float] = []
+    cams_pts: list[dict[str, float]] = []
+
+    for idx, (la, lo) in enumerate(zip(pt_lats, pt_lons)):
+        wh = w_items[idx].get("hourly", {}) if idx < len(w_items) else {}
+        times = wh.get("time", [])
+        h_idx = next((i for i, t in enumerate(times) if str(t) >= now_iso), max(len(times) - 1, 0))
+        ws_list = wh.get("wind_speed_10m", [1.5])
+        wd_list = wh.get("wind_direction_10m", [180.0])
+        ws = float(ws_list[h_idx] if h_idx < len(ws_list) and ws_list[h_idx] is not None else 1.5)
+        wd = float(wd_list[h_idx] if h_idx < len(wd_list) and wd_list[h_idx] is not None else 180.0)
+        rad = np.deg2rad(wd)
+        u_vals.append(round(float(-ws * np.sin(rad)), 2))
+        v_vals.append(round(float(-ws * np.cos(rad)), 2))
+
+        aqh = aq_items[idx].get("hourly", {}) if idx < len(aq_items) else {}
+        pm_l = aqh.get("pm2_5", [20.0])
+        du_l = aqh.get("dust", [4.0])
+        aq_idx = min(h_idx, max(len(pm_l) - 1, 0))
+        pm_v = float(pm_l[aq_idx] if aq_idx < len(pm_l) and pm_l[aq_idx] is not None else 20.0)
+        du_v = float(du_l[aq_idx] if aq_idx < len(du_l) and du_l[aq_idx] is not None else 4.0)
+        cams_pts.append({"lat": la, "lon": lo, "pm2_5": round(pm_v, 1), "dust": round(du_v, 1)})
+
+    payload = {
+        "wind_grid": {
+            "lats": lats,
+            "lons": lons,
+            "u": u_vals,
+            "v": v_vals,
+        },
+        "cams_points": cams_pts,
+    }
+    ttl_cache.set(cache_key, payload)
+    return payload
+
+
+async def asyncio_gather_text(
+    client: httpx.AsyncClient, lats_str: str, lons_str: str
+) -> tuple[str, str]:
+    import asyncio
+
+    w_coro = _get_text_with_retry(
+        client,
+        OPENMETEO_FORECAST_URL,
+        params={
+            "latitude": lats_str,
+            "longitude": lons_str,
+            "past_days": 0,
+            "forecast_days": 1,
+            "hourly": "wind_speed_10m,wind_direction_10m",
+            "wind_speed_unit": "ms",
+            "timezone": "UTC",
+        },
+    )
+    aq_coro = _get_text_with_retry(
+        client,
+        OPENMETEO_AQ_URL,
+        params={
+            "latitude": lats_str,
+            "longitude": lons_str,
+            "past_days": 0,
+            "forecast_days": 1,
+            "hourly": "pm2_5,dust",
+            "timezone": "UTC",
+        },
+    )
+    return await asyncio.gather(w_coro, aq_coro)
 
 
 async def fetch_firms_recent(

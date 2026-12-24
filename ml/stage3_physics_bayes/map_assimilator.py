@@ -144,6 +144,7 @@ class BayesianMAPAssimilator:
         query_pblh_m: float,
         query_timestamp_utc: pd.Timestamp | str,
         query_c_regional_prior: float,
+        wind_history_uv: list[tuple[float, float]] | None = None,
     ) -> AttributionResult:
         """Assimilate a trailing station window and attribute contributions at (lat, lon)."""
         t0 = time.perf_counter()
@@ -151,12 +152,16 @@ class BayesianMAPAssimilator:
         d_blocks = []
         y_blocks = []
         reg_blocks = []
+        hist_uv: list[tuple[float, float]] = []
         for ts, grp in window_station_records.groupby("timestamp_utc", sort=True):
+            u_t = float(grp["u_wind"].iloc[0])
+            v_t = float(grp["v_wind"].iloc[0])
+            hist_uv.append((u_t, v_t))
             d_t = self.dispersion.transfer_matrix(
                 grp["latitude"].to_numpy(dtype=np.float64),
                 grp["longitude"].to_numpy(dtype=np.float64),
-                u_ms=float(grp["u_wind"].iloc[0]),
-                v_ms=float(grp["v_wind"].iloc[0]),
+                u_ms=u_t,
+                v_ms=v_t,
                 pblh_m=float(grp["pblh_filled"].iloc[0]),
                 timestamp_utc=pd.Timestamp(ts),
             )
@@ -210,6 +215,7 @@ class BayesianMAPAssimilator:
             u_ms=query_u_ms,
             v_ms=query_v_ms,
             pblh_m=query_pblh_m,
+            wind_history_uv=wind_history_uv or (hist_uv if len(hist_uv) >= 3 else None),
         )
         latency_ms = (time.perf_counter() - t0) * 1000.0
 

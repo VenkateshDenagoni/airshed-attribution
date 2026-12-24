@@ -45,6 +45,8 @@ class SankeyLink(BaseModel):
 
 class AttributionResponse(BaseModel):
     city: str
+    resolution_tier: str = "airshed_0.01deg"
+    hours_ago: int = 0
     timestamp_utc: str
     lat: float
     lon: float
@@ -62,6 +64,9 @@ class AttributionResponse(BaseModel):
     u_wind: float
     v_wind: float
     pblh_m: float
+    repaired_stations_count: int = 0
+    advisory: dict[str, str] = Field(default_factory=dict)
+    upwind_culprits: list[dict[str, Any]] = Field(default_factory=list)
     sector_shares_ug: dict[str, float]
     sector_shares_pct: dict[str, float]
     error_bands: dict[str, ErrorBand]
@@ -127,6 +132,9 @@ class IndiaOverviewResponse(BaseModel):
     total_stations: int
     total_cities: int
     data_freshness_utc: str | None = None
+    repaired_station_ids: list[str] = Field(default_factory=list)
+    wind_grid: dict[str, Any] = Field(default_factory=dict)
+    cams_points: list[dict[str, float]] = Field(default_factory=list)
     cities: list[dict[str, Any]]
     stations: list[dict[str, Any]]
     point_sources: list[dict[str, Any]]

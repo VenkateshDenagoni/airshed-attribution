@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -93,43 +94,105 @@ def test_india_overview_endpoint_zero_api_key() -> None:
         assert len(body["firms_fires"]) > 0
 
 
-def test_live_cache_path_and_multicity_switching(tmp_path: Path) -> None:
+def test_live_cache_path_and_multicity_switching(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("AIRSHED_DISABLE_POLLER", "1")
     with TestClient(app) as client:
         engine = app.state.engine
         orig_cache = engine._ttl_cache
         engine._ttl_cache = SQLiteTTLCache(db_path=tmp_path / "test_live_cache.sqlite")
         try:
-            # Seed isolated TTL cache entries to verify live Stage 3 MAP + <500ms latency
-            engine._ttl_cache.set(
-                "openmeteo_spatial:17.45:78.45",
+            now_h = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
+            past_winds_hyd = [
                 {
-                    "u_wind": 2.1,
-                    "v_wind": -1.4,
-                    "wind_speed_10m": 2.52,
+                    "timestamp_utc": (now_h - timedelta(hours=23 - k)).isoformat(),
+                    "u_wind": 2.0 + 0.08 * k,
+                    "v_wind": -1.4 + 0.1 * k,
+                    "wind_speed_10m": 2.5,
                     "pblh_m": 620.0,
-                    "pblh_spatial_std": 35.0,
                     "temperature_2m": 27.5,
                     "relative_humidity_2m": 58.0,
+                    "precipitation": 0.0,
+                }
+                for k in range(24)
+            ]
+            aq_hyd = [
+                {
+                    "timestamp_utc": (now_h - timedelta(hours=23 - k)).isoformat(),
+                    "pm2_5": 42.0 + 0.5 * (k % 6),
+                    "dust": 9.0,
+                    "no2": 22.0,
+                    "so2": 8.0,
+                }
+                for k in range(24)
+            ]
+            engine._ttl_cache.set("openmeteo_past_winds:17.45:78.45:1", past_winds_hyd)
+            engine._ttl_cache.set("openmeteo_aq:17.45:78.45:1", aq_hyd)
+            engine._ttl_cache.set("openmeteo_past_winds:28.61:77.21:1", past_winds_hyd)
+            engine._ttl_cache.set("openmeteo_aq:28.61:77.21:1", aq_hyd)
+            engine._ttl_cache.set(
+                "india_env_grid:6x6",
+                {
+                    "wind_grid": {"lats": [8.0, 34.5], "lons": [69.0, 95.0], "u": [1.5] * 4, "v": [-0.8] * 4},
+                    "cams_points": [{"lat": 20.0, "lon": 78.0, "pm2_5": 40.0, "dust": 8.0}],
                 },
             )
-            # Ensure All-India CPCB station cache is populated cleanly
-            assert client.get("/api/india").status_code == 200
+
+            # All-India CPCB station cache populated cleanly
+            ind_resp = client.get("/api/india")
+            assert ind_resp.status_code == 200
+            assert "wind_grid" in ind_resp.json()
 
             t0 = time.perf_counter()
             live_resp = client.get(
                 "/api/attribute",
-                params={"lat": 17.45, "lon": 78.45, "city": "Hyderabad", "mode": "live"},
+                params={"lat": 17.45, "lon": 78.45, "mode": "live"},
             )
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             assert live_resp.status_code == 200
             live_body = live_resp.json()
             assert live_body["data_mode"] == "live"
+            assert live_body["resolution_tier"] == "airshed_0.01deg"
+            assert live_body["upwind_plume_geojson"]["properties"]["curved"] is True
+            assert "recommended_action" in live_body["advisory"]
             assert live_body["mass_residual_pct"] < 5.0
             assert elapsed_ms < 500.0
+
+            # Timeline scrubber offset (hours_ago=6)
+            t6 = client.get(
+                "/api/attribute",
+                params={"lat": 17.45, "lon": 78.45, "mode": "live", "hours_ago": 6},
+            )
+            assert t6.status_code == 200
+            assert t6.json()["hours_ago"] == 6
+
+            # Click-anywhere India: Delhi outside Hyderabad/Bengaluru 0.01 deg grids
+            delhi_resp = client.get(
+                "/api/attribute",
+                params={"lat": 28.6139, "lon": 77.2090, "mode": "live"},
+            )
+            assert delhi_resp.status_code == 200
+            delhi_body = delhi_resp.json()
+            assert delhi_body["resolution_tier"] == "national_live_hybrid"
+            assert delhi_body["total_pm25_ug"] > 0.0
+            assert delhi_body["mass_residual_pct"] < 5.0
+            assert len(delhi_body["sankey_links"]) >= 3
+
+            # Verify simulation works seamlessly anywhere in India matching baseline
+            delhi_sim = client.post(
+                "/api/simulate",
+                json={
+                    "lat": delhi_body["lat"],
+                    "lon": delhi_body["lon"],
+                    "timestamp_utc": delhi_body["timestamp_utc"],
+                    "multipliers": {"transport": 0.5},
+                },
+            )
+            assert delhi_sim.status_code == 200
+            assert abs(delhi_sim.json()["baseline_pm25"] - delhi_body["total_pm25_ug"]) < 0.25
         finally:
             engine._ttl_cache = orig_cache
 
-        # If Bengaluru pipeline has been built, verify seamless multi-city switching
+        # Verify Bengaluru if pipeline is built
         h = client.get("/api/health").json()
         if "Bengaluru" in h["trained_cities"]:
             bh = client.get("/api/health", params={"city": "Bengaluru"})

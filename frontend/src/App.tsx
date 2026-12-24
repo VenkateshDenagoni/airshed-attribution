@@ -26,6 +26,15 @@ const DEFAULT_MULTIPLIERS: Record<string, number> = {
   regional: 1.0,
 };
 
+const QUICK_DESTINATIONS: Array<{ label: string; lat: number; lon: number; zoom: number; cityArg?: string }> = [
+  { label: "All India", lat: 21.8, lon: 79.0, zoom: 5 },
+  { label: "Hyderabad · 0.01°", lat: 17.45, lon: 78.45, zoom: 11, cityArg: "Hyderabad" },
+  { label: "Bengaluru · 0.01°", lat: 12.97, lon: 77.59, zoom: 11, cityArg: "Bengaluru" },
+  { label: "Delhi", lat: 28.6139, lon: 77.209, zoom: 10 },
+  { label: "Mumbai", lat: 19.076, lon: 72.8777, zoom: 10 },
+  { label: "Kolkata", lat: 22.5726, lon: 88.3639, zoom: 10 },
+];
+
 function formatUtcShort(iso: string): string {
   return iso.replace("T", " ").slice(5, 16) + " UTC";
 }
@@ -47,24 +56,25 @@ function mixingLabel(pblhM?: number): string {
 }
 
 export function App() {
-  const [viewMode, setViewMode] = useState<"city" | "india">("city");
-  const [selectedCity, setSelectedCity] = useState<string>("Hyderabad");
-  const [dataMode, setDataMode] = useState<"auto" | "live" | "historical">("auto");
-  const [selectedTimestamp, setSelectedTimestamp] = useState<string>("");
-  const [indiaSearch, setIndiaSearch] = useState<string>("");
-  const [focusIndiaTarget, setFocusIndiaTarget] = useState<{
-    lat: number;
-    lon: number;
-    label: string;
-  } | null>(null);
+  const [dataMode, setDataMode] = useState<"live" | "historical">("live");
+  const [hoursAgo, setHoursAgo] = useState<number>(0);
+  const [cityQuery, setCityQuery] = useState<string>("");
+  const [showSearchMenu, setShowSearchMenu] = useState<boolean>(false);
+  const [isIndiaOverviewView, setIsIndiaOverviewView] = useState<boolean>(true);
 
-  const [health, setHealth] = useState<HealthResponse | null>(null);
-  const [indiaOverview, setIndiaOverview] = useState<IndiaOverviewResponse | null>(null);
-  const [indiaError, setIndiaError] = useState<string | null>(null);
   const [coords, setCoords] = useState<{ lat: number; lon: number }>({
     lat: 17.45,
     lon: 78.45,
   });
+  const [flyTarget, setFlyTarget] = useState<{
+    lat: number;
+    lon: number;
+    zoom: number;
+    nonce: number;
+  } | null>(null);
+
+  const [healthCache, setHealthCache] = useState<Record<string, HealthResponse>>({});
+  const [indiaOverview, setIndiaOverview] = useState<IndiaOverviewResponse | null>(null);
   const [attribution, setAttribution] = useState<AttributionResponse | null>(null);
   const [simulation, setSimulation] = useState<SimulateResponse | null>(null);
   const [multipliers, setMultipliers] = useState<Record<string, number>>(DEFAULT_MULTIPLIERS);
@@ -72,43 +82,28 @@ export function App() {
   const [isLoadingAttr, setIsLoadingAttr] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  // Load All-India live stations + wind grid + CAMS points immediately and pre-cache trained cities
   useEffect(() => {
     fetchIndiaOverview(false)
-      .then((res) => {
-        setIndiaOverview(res);
-        setIndiaError(null);
-      })
-      .catch((err: unknown) => {
-        setIndiaError(String(err));
+      .then(setIndiaOverview)
+      .catch(() => {
+        /* non-fatal if /api/india initially warming up */
       });
+    for (const c of ["Hyderabad", "Bengaluru"]) {
+      fetchHealth(c)
+        .then((h) => setHealthCache((prev) => ({ ...prev, [h.city.toLowerCase()]: h })))
+        .catch(() => {});
+    }
   }, []);
 
+  // Recompute attribution automatically whenever receptor coordinates, feed mode, or timeline change
   useEffect(() => {
-    let active = true;
-    fetchHealth(selectedCity)
-      .then((h) => {
-        if (!active) return;
-        setHealth(h);
-        setCoords({ lat: h.center_lat, lon: h.center_lon });
-        setSelectedTimestamp("");
-        setMultipliers(DEFAULT_MULTIPLIERS);
-      })
-      .catch((err: unknown) => {
-        if (active) setErrorMsg(String(err));
-      });
-    return () => {
-      active = false;
-    };
-  }, [selectedCity]);
-
-  useEffect(() => {
-    if (!health || health.city.toLowerCase() !== selectedCity.toLowerCase()) return;
     let active = true;
     setIsLoadingAttr(true);
     fetchAttribution(coords.lat, coords.lon, {
-      city: selectedCity,
+      city: "auto",
       mode: dataMode,
-      timestamp: dataMode === "historical" && selectedTimestamp ? selectedTimestamp : undefined,
+      hours_ago: hoursAgo,
     })
       .then((res) => {
         if (!active) return;
@@ -116,6 +111,11 @@ export function App() {
         setSelectedLink(null);
         setErrorMsg(null);
         setIsLoadingAttr(false);
+        if (res.resolution_tier === "airshed_0.01deg" && !healthCache[res.city.toLowerCase()]) {
+          fetchHealth(res.city)
+            .then((h) => setHealthCache((prev) => ({ ...prev, [h.city.toLowerCase()]: h })))
+            .catch(() => {});
+        }
       })
       .catch((err: unknown) => {
         if (active) {
@@ -126,35 +126,96 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [health, coords.lat, coords.lon, selectedCity, dataMode, selectedTimestamp]);
+  }, [coords.lat, coords.lon, dataMode, hoursAgo]);
 
+  // Synchronize Policy Simulator strictly behind resolved attribution for exact baseline parity
   useEffect(() => {
-    if (!health || health.city.toLowerCase() !== selectedCity.toLowerCase()) return;
-    if (!attribution || attribution.city.toLowerCase() !== selectedCity.toLowerCase()) return;
+    if (!attribution) return;
+    if (
+      Math.abs(attribution.lat - coords.lat) > 0.002 ||
+      Math.abs(attribution.lon - coords.lon) > 0.002
+    ) {
+      return;
+    }
     let active = true;
     postSimulate(attribution.lat, attribution.lon, multipliers, {
-      city: attribution.city,
+      city: attribution.resolution_tier === "airshed_0.01deg" ? attribution.city : undefined,
       timestamp: attribution.timestamp_utc,
     })
       .then((res) => {
         if (active) setSimulation(res);
       })
-      .catch(() => {
-        /* keep previous simulation if request canceled */
-      });
+      .catch(() => {});
     return () => {
       active = false;
     };
-  }, [health, selectedCity, attribution, multipliers]);
+  }, [attribution, coords.lat, coords.lon, multipliers]);
 
-  const handleSelectCoord = useCallback((lat: number, lon: number) => {
+  const searchMatches = useMemo(() => {
+    if (!indiaOverview) return [];
+    const q = cityQuery.trim().toLowerCase();
+    const trainedSet = new Set(
+      indiaOverview.cities.filter((c) => c.trained).map((c) => c.city.toLowerCase())
+    );
+    const byCity = new Map<
+      string,
+      { city: string; state: string; lat: number; lon: number; aqi: number | null; count: number; trained: boolean }
+    >();
+
+    for (const st of indiaOverview.stations) {
+      if (q && !st.city.toLowerCase().includes(q) && !(st.state ?? "").toLowerCase().includes(q)) {
+        continue;
+      }
+      const cur = byCity.get(st.city) ?? {
+        city: st.city,
+        state: st.state ?? "",
+        lat: st.latitude,
+        lon: st.longitude,
+        aqi: st.aqi,
+        count: 0,
+        trained: trainedSet.has(st.city.toLowerCase()),
+      };
+      cur.count += 1;
+      if (cur.aqi == null && st.aqi != null) cur.aqi = st.aqi;
+      byCity.set(st.city, cur);
+    }
+
+    return Array.from(byCity.values())
+      .sort((a, b) => Number(b.trained) - Number(a.trained) || b.count - a.count)
+      .slice(0, 12);
+  }, [indiaOverview, cityQuery]);
+
+  const handleSelectCoord = useCallback((lat: number, lon: number, autoZoom = false) => {
     setCoords({ lat, lon });
+    if (autoZoom) {
+      setIsIndiaOverviewView(false);
+      setFlyTarget({ lat, lon, zoom: 11, nonce: Date.now() });
+    }
   }, []);
 
-  const handleSelectIndiaCity = useCallback((city: string) => {
-    setSelectedCity(city);
-    setViewMode("city");
-  }, []);
+  const handleQuickJump = (dest: (typeof QUICK_DESTINATIONS)[number]) => {
+    setCityQuery("");
+    setFlyTarget({ lat: dest.lat, lon: dest.lon, zoom: dest.zoom, nonce: Date.now() });
+    if (dest.zoom >= 9) {
+      setIsIndiaOverviewView(false);
+      setCoords({ lat: dest.lat, lon: dest.lon });
+    } else {
+      setIsIndiaOverviewView(true);
+    }
+  };
+
+  const handleSearchPick = (item: { city: string; lat: number; lon: number; trained: boolean }) => {
+    setCityQuery(item.city);
+    setShowSearchMenu(false);
+    setIsIndiaOverviewView(false);
+    setCoords({ lat: item.lat, lon: item.lon });
+    setFlyTarget({
+      lat: item.lat,
+      lon: item.lon,
+      zoom: item.trained ? 11 : 10,
+      nonce: Date.now(),
+    });
+  };
 
   const handleSelectLink = useCallback((link: SankeyLink) => {
     setSelectedLink(link);
@@ -164,99 +225,16 @@ export function App() {
     setMultipliers((prev) => ({ ...prev, [key]: value }));
   }, []);
 
-  const handleEpisodeSelect = (val: string) => {
-    if (val === "LIVE") {
-      setDataMode("live");
-      setSelectedTimestamp("");
-    } else if (val === "AUTO") {
-      setDataMode("auto");
-      setSelectedTimestamp("");
-    } else {
-      setDataMode("historical");
-      setSelectedTimestamp(val);
-    }
-  };
-
-  // Search across all ~292 live Indian cities when user types in All-India Explorer
-  const filteredIndiaCities = useMemo(() => {
-    if (!indiaOverview) return [];
-    const q = indiaSearch.trim().toLowerCase();
-    if (!q) return indiaOverview.cities;
-
-    const trainedSet = new Set(indiaOverview.cities.filter((c) => c.trained).map((c) => c.city.toLowerCase()));
-    const byCity = new Map<
-      string,
-      {
-        city: string;
-        slug: string;
-        center_lat: number;
-        center_lon: number;
-        trained: boolean;
-        station_count: number;
-        pms: number[];
-        aqis: number[];
-      }
-    >();
-
-    for (const st of indiaOverview.stations) {
-      if (!st.city.toLowerCase().includes(q) && !(st.state ?? "").toLowerCase().includes(q)) continue;
-      const key = st.city;
-      const cur = byCity.get(key) ?? {
-        city: st.city,
-        slug: st.city.toLowerCase(),
-        center_lat: st.latitude,
-        center_lon: st.longitude,
-        trained: trainedSet.has(st.city.toLowerCase()),
-        station_count: 0,
-        pms: [],
-        aqis: [],
-      };
-      cur.station_count += 1;
-      if (st.pm2_5 != null) cur.pms.push(st.pm2_5);
-      if (st.aqi != null) cur.aqis.push(st.aqi);
-      byCity.set(key, cur);
-    }
-
-    return Array.from(byCity.values())
-      .map((entry) => {
-        const meanPm =
-          entry.pms.length > 0
-            ? Math.round((entry.pms.reduce((a, b) => a + b, 0) / entry.pms.length) * 10) / 10
-            : null;
-        const meanAqi =
-          entry.aqis.length > 0
-            ? Math.round(entry.aqis.reduce((a, b) => a + b, 0) / entry.aqis.length)
-            : null;
-        return {
-          city: entry.city,
-          slug: entry.slug,
-          center_lat: entry.center_lat,
-          center_lon: entry.center_lon,
-          trained: entry.trained,
-          api_key_required: false,
-          station_count: entry.station_count,
-          mean_pm25: meanPm,
-          max_pm25: null,
-          aqi: meanAqi,
-          aqi_category: meanAqi == null ? "Live Feed" : meanAqi <= 50 ? "Good" : meanAqi <= 100 ? "Satisfactory" : meanAqi <= 200 ? "Moderate" : meanAqi <= 300 ? "Poor" : "Very Poor",
-        };
-      })
-      .sort((a, b) => Number(b.trained) - Number(a.trained) || b.station_count - a.station_count)
-      .slice(0, 30);
-  }, [indiaOverview, indiaSearch]);
+  const activeHealth = useMemo(() => {
+    if (!attribution || attribution.resolution_tier !== "airshed_0.01deg") return null;
+    return healthCache[attribution.city.toLowerCase()] ?? null;
+  }, [attribution, healthCache]);
 
   const isPolicyActive = Object.values(multipliers).some((v) => Math.abs(v - 1.0) > 1e-3);
   const activeNodes =
     isPolicyActive && simulation ? simulation.sankey_nodes : attribution?.sankey_nodes ?? [];
   const activeLinks =
     isPolicyActive && simulation ? simulation.sankey_links : attribution?.sankey_links ?? [];
-
-  const episodeValue =
-    dataMode === "live"
-      ? "LIVE"
-      : dataMode === "historical" && selectedTimestamp
-        ? selectedTimestamp
-        : "AUTO";
 
   const pm25Num = isPolicyActive && simulation ? simulation.simulated_pm25 : attribution?.total_pm25_ug;
   const aqiNum = isPolicyActive && simulation ? simulation.simulated_aqi : attribution?.aqi;
@@ -268,10 +246,10 @@ export function App() {
   const regSharePct = Math.round((regUg / totSplit) * 100);
   const locSharePct = 100 - regSharePct;
 
-  const liveFallbackNote =
-    !isLoadingAttr && dataMode === "live" && attribution && attribution.data_mode !== "live"
-      ? "Live CPCB/Open-Meteo feed unavailable or <2 active stations right now — showing latest archived CPCB episode."
-      : null;
+  const tierLabel =
+    attribution?.resolution_tier === "airshed_0.01deg"
+      ? "0.01° City Airshed"
+      : "National Live Hybrid";
 
   return (
     <div className="app-shell">
@@ -281,62 +259,98 @@ export function App() {
           <div>
             <h1>
               Airshed Fusion ·{" "}
-              {viewMode === "india" ? "All-India Overview" : health?.city ?? selectedCity}
+              {isIndiaOverviewView ? "All-India Overview" : attribution ? attribution.city : "All-India Live"}
+              <span className="tier-pill">{tierLabel}</span>
             </h1>
-            <p>5-Stage Physics + ML Attribution · Zero API Keys (CPCB · Open-Meteo · Climate TRACE · FIRMS)</p>
+            <p>
+              Always-Live All-India Source Attribution · Zero API Keys (CPCB · Open-Meteo CAMS · Climate TRACE · FIRMS)
+            </p>
           </div>
         </div>
 
         <div className="controls-bar">
+          <div className="search-wrap">
+            <input
+              type="search"
+              className="city-search-nav"
+              placeholder="Search any Indian city…"
+              value={cityQuery}
+              onFocus={() => setShowSearchMenu(true)}
+              onBlur={() => window.setTimeout(() => setShowSearchMenu(false), 180)}
+              onChange={(e) => {
+                setCityQuery(e.target.value);
+                setShowSearchMenu(true);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && searchMatches.length > 0) {
+                  handleSearchPick(searchMatches[0]);
+                }
+              }}
+            />
+            {showSearchMenu && searchMatches.length > 0 && (
+              <div className="search-dropdown">
+                {searchMatches.map((m) => (
+                  <button
+                    key={m.city}
+                    type="button"
+                    className="search-item"
+                    onMouseDown={() => handleSearchPick(m)}
+                  >
+                    <span>
+                      <strong>{m.city}</strong>
+                      {m.state ? <small> · {m.state}</small> : null}
+                    </span>
+                    <span className="search-meta">
+                      {m.trained && <span className="tier-pill-sm">0.01°</span>}
+                      {m.aqi != null && (
+                        <span className={`aqi-chip ${aqiBadgeClass(m.aqi)}`}>AQI {m.aqi}</span>
+                      )}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="quick-pills">
+            {QUICK_DESTINATIONS.map((dest) => {
+              const isActivePill =
+                (dest.zoom < 9 && isIndiaOverviewView) ||
+                (!isIndiaOverviewView &&
+                  Math.abs(coords.lat - dest.lat) < 0.08 &&
+                  Math.abs(coords.lon - dest.lon) < 0.08);
+              return (
+                <button
+                  key={dest.label}
+                  type="button"
+                  className={`btn-xs ${isActivePill ? "btn-primary" : ""}`}
+                  onClick={() => handleQuickJump(dest)}
+                >
+                  {dest.label}
+                </button>
+              );
+            })}
+          </div>
+
           <div className="segmented">
             <button
               type="button"
-              className={`seg-btn ${viewMode === "india" ? "active" : ""}`}
-              onClick={() => setViewMode("india")}
+              className={`seg-btn ${dataMode === "live" ? "active" : ""}`}
+              onClick={() => {
+                setDataMode("live");
+                setHoursAgo(0);
+              }}
             >
-              All-India Map ({indiaOverview ? indiaOverview.total_stations : 573})
+              Live
             </button>
             <button
               type="button"
-              className={`seg-btn ${viewMode === "city" ? "active" : ""}`}
-              onClick={() => setViewMode("city")}
+              className={`seg-btn ${dataMode === "historical" ? "active" : ""}`}
+              onClick={() => setDataMode("historical")}
             >
-              City 0.01° Airshed
+              Archive
             </button>
           </div>
-
-          <label className="control-field">
-            <span>City</span>
-            <select
-              value={selectedCity}
-              onChange={(e) => {
-                setSelectedCity(e.target.value);
-                setViewMode("city");
-              }}
-            >
-              {(health?.trained_cities ?? ["Hyderabad"]).map((c) => (
-                <option key={c} value={c}>
-                  {c} (5-Stage Ready)
-                </option>
-              ))}
-            </select>
-          </label>
-
-          <label className="control-field">
-            <span>Feed</span>
-            <select value={episodeValue} onChange={(e) => handleEpisodeSelect(e.target.value)}>
-              <option value="AUTO">Latest Cached Episode (Fast)</option>
-              <option value="LIVE">Live Real-Time (0 API Keys)</option>
-              {(health?.available_timestamps ?? [])
-                .slice(-24)
-                .reverse()
-                .map((ts) => (
-                  <option key={ts} value={ts}>
-                    Archive: {formatUtcShort(ts)}
-                  </option>
-                ))}
-            </select>
-          </label>
         </div>
       </header>
 
@@ -351,7 +365,7 @@ export function App() {
             )}
           </div>
           <div className="metric-value">
-            {pm25Num != null ? `${pm25Num.toFixed(1)} µg/m³` : "Loading…"}
+            {pm25Num != null ? `${pm25Num.toFixed(1)} µg/m³` : isLoadingAttr ? "Syncing live…" : "—"}
           </div>
         </div>
 
@@ -385,182 +399,65 @@ export function App() {
 
         <div className="metric-card">
           <div className="metric-label">
-            <span>Telemetry Provenance</span>
+            <span>Feed Provenance</span>
             {attribution && (
               <span className="metric-sub">{attribution.inference_ms.toFixed(0)} ms</span>
             )}
           </div>
           <div className={`metric-value-sm ${attribution?.data_mode === "live" ? "text-live" : ""}`}>
             {attribution
-              ? `${attribution.data_mode === "live" ? "LIVE" : "ARCHIVED"} · ${formatUtcShort(attribution.timestamp_utc)}`
-              : "Loading…"}
+              ? `${attribution.data_mode === "live" ? "LIVE" : "CACHED"}${
+                  hoursAgo > 0 ? ` (-${hoursAgo}h)` : ""
+                } · ${formatUtcShort(attribution.timestamp_utc)}`
+              : "Syncing live…"}
           </div>
         </div>
       </section>
 
-      {(errorMsg || liveFallbackNote) && (
-        <div className={errorMsg ? "alert-bar alert-err" : "alert-bar alert-warn"}>
-          {errorMsg ? `API Error: ${errorMsg}` : liveFallbackNote}
-        </div>
-      )}
+      {errorMsg && <div className="alert-bar alert-err">API Error: {errorMsg}</div>}
 
       <main className="main-grid">
         <AirshedMap
-          viewMode={viewMode}
-          health={health}
+          health={activeHealth}
           indiaOverview={indiaOverview}
           attribution={attribution}
           selectedLat={coords.lat}
           selectedLon={coords.lon}
-          focusIndiaTarget={focusIndiaTarget}
+          hoursAgo={hoursAgo}
+          flyTarget={flyTarget}
           onSelectCoordinate={handleSelectCoord}
-          onSelectIndiaCity={handleSelectIndiaCity}
+          onChangeHoursAgo={setHoursAgo}
         />
 
         <div className="right-col">
-          {viewMode === "india" ? (
-            indiaOverview ? (
-              <div className="card">
-                <div className="card-header">
-                  <h2>India Live Coverage ({indiaOverview.total_cities} Cities · 0 API Keys)</h2>
-                  <button
-                    type="button"
-                    className="btn-xs"
-                    onClick={() =>
-                      fetchIndiaOverview(true)
-                        .then((r) => {
-                          setIndiaOverview(r);
-                          setIndiaError(null);
-                        })
-                        .catch((e: unknown) => setIndiaError(String(e)))
-                    }
-                  >
-                    Refresh Feed
-                  </button>
-                </div>
+          <SankeyFlow
+            nodes={activeNodes}
+            links={activeLinks}
+            titleSuffix={
+              isPolicyActive
+                ? "Policy Scenario"
+                : attribution?.data_mode === "live"
+                  ? "Live"
+                  : "Cached"
+            }
+            onSelectLink={handleSelectLink}
+          />
 
-                <input
-                  type="search"
-                  className="city-search"
-                  placeholder="Search any of 292 Indian cities (e.g. Delhi, Patna, Mumbai, Jaipur)…"
-                  value={indiaSearch}
-                  onChange={(e) => setIndiaSearch(e.target.value)}
-                />
+          <ShapTooltip
+            selectedLink={selectedLink}
+            shapDrivers={attribution?.shap_drivers ?? {}}
+            errorBands={attribution?.error_bands ?? {}}
+            upwindCulprits={attribution?.upwind_culprits ?? []}
+            advisory={attribution?.advisory}
+            repairedCount={attribution?.repaired_stations_count ?? 0}
+          />
 
-                <div className="india-table-wrap">
-                  <table className="india-table">
-                    <thead>
-                      <tr>
-                        <th>City</th>
-                        <th>Stns</th>
-                        <th>PM2.5</th>
-                        <th>CPCB AQI</th>
-                        <th>Key?</th>
-                        <th>Action</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {filteredIndiaCities.map((c) => (
-                        <tr key={c.slug}>
-                          <td>
-                            <strong>{c.city}</strong>
-                          </td>
-                          <td>{c.station_count}</td>
-                          <td>{c.mean_pm25 != null ? `${c.mean_pm25} µg/m³` : "—"}</td>
-                          <td>
-                            <span className={`aqi-chip ${aqiBadgeClass(c.aqi)}`}>
-                              {c.aqi != null ? `${c.aqi} · ${c.aqi_category}` : c.aqi_category}
-                            </span>
-                          </td>
-                          <td>
-                            <span className="pill-free">None</span>
-                          </td>
-                          <td>
-                            {c.trained ? (
-                              <button
-                                type="button"
-                                className="btn-xs btn-primary"
-                                onClick={() => handleSelectIndiaCity(c.city)}
-                              >
-                                Inspect 0.01°
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                className="btn-xs"
-                                onClick={() =>
-                                  setFocusIndiaTarget({
-                                    lat: c.center_lat,
-                                    lon: c.center_lon,
-                                    label: c.city,
-                                  })
-                                }
-                              >
-                                Locate
-                              </button>
-                            )}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            ) : (
-              <div className="card">
-                <div className="card-header">
-                  <h2>All-India Feed Unavailable</h2>
-                  <button
-                    type="button"
-                    className="btn-xs"
-                    onClick={() =>
-                      fetchIndiaOverview(true)
-                        .then((r) => {
-                          setIndiaOverview(r);
-                          setIndiaError(null);
-                        })
-                        .catch((e: unknown) => setIndiaError(String(e)))
-                    }
-                  >
-                    Retry /api/india
-                  </button>
-                </div>
-                <p className="muted-empty">
-                  {indiaError
-                    ? `Failed to load /api/india (${indiaError}).`
-                    : "Loading All-India CPCB stations…"}
-                </p>
-              </div>
-            )
-          ) : (
-            <>
-              <SankeyFlow
-                nodes={activeNodes}
-                links={activeLinks}
-                titleSuffix={
-                  isPolicyActive
-                    ? "Policy Scenario"
-                    : attribution?.data_mode === "live"
-                      ? "Live"
-                      : "Cached"
-                }
-                onSelectLink={handleSelectLink}
-              />
-
-              <ShapTooltip
-                selectedLink={selectedLink}
-                shapDrivers={attribution?.shap_drivers ?? {}}
-                errorBands={attribution?.error_bands ?? {}}
-              />
-
-              <PolicySliders
-                multipliers={multipliers}
-                simulation={simulation}
-                onChangeMultiplier={handleMultiplierChange}
-                onApplyPreset={setMultipliers}
-              />
-            </>
-          )}
+          <PolicySliders
+            multipliers={multipliers}
+            simulation={simulation}
+            onChangeMultiplier={handleMultiplierChange}
+            onApplyPreset={setMultipliers}
+          />
         </div>
       </main>
     </div>

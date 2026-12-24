@@ -1,26 +1,55 @@
-"""FastAPI entry point serving /api/attribute, /api/simulate, /api/health, and /api/india."""
+"""FastAPI entry point serving All-India live attribution, simulation, and background live poller."""
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import logging
+import os
 from contextlib import asynccontextmanager
 
+import httpx
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend.engine import AirshedEngine
 from backend.routers import attribution, health, india, simulate
 
+logger = logging.getLogger(__name__)
+
+
+async def _live_poller_loop(engine: AirshedEngine, interval_seconds: int = 900) -> None:
+    """Keep All-India CPCB, Open-Meteo wind/CAMS, and FIRMS fires warm in SQLite cache."""
+    while True:
+        try:
+            await engine.warmup_live_cycle()
+        except asyncio.CancelledError:
+            raise
+        except (httpx.HTTPError, TimeoutError, OSError, RuntimeError, ValueError) as exc:
+            logger.debug("Background live warmup cycle skipped: %s", exc)
+        await asyncio.sleep(interval_seconds)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    app.state.engine = AirshedEngine()
-    yield
+    engine = AirshedEngine()
+    app.state.engine = engine
+    poller_task: asyncio.Task[None] | None = None
+    if os.getenv("AIRSHED_DISABLE_POLLER") != "1":
+        poller_task = asyncio.create_task(_live_poller_loop(engine))
+    try:
+        yield
+    finally:
+        if poller_task is not None:
+            poller_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await poller_task
 
 
 app = FastAPI(
     title="Airshed Attribution API",
-    version="0.2.0",
-    description="Prior-anchored 5-stage hybrid ML/physics source attribution & policy simulator across India.",
+    version="0.3.0",
+    description="All-India always-live 5-stage hybrid ML/physics source attribution & policy simulator.",
     lifespan=lifespan,
 )
 

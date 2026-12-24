@@ -1,27 +1,30 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import L from "leaflet";
+import indiaBoundaryData from "../data/indiaBoundary.json";
 import type {
   AttributionResponse,
   HealthResponse,
   IndiaOverviewResponse,
+  IndiaStation,
 } from "../api/client";
 
 interface AirshedMapProps {
-  viewMode: "city" | "india";
   health: HealthResponse | null;
   indiaOverview: IndiaOverviewResponse | null;
   attribution: AttributionResponse | null;
   selectedLat: number;
   selectedLon: number;
-  focusIndiaTarget?: { lat: number; lon: number; label: string } | null;
-  onSelectCoordinate: (lat: number, lon: number) => void;
-  onSelectIndiaCity: (city: string) => void;
+  hoursAgo: number;
+  flyTarget: { lat: number; lon: number; zoom: number; nonce: number } | null;
+  onSelectCoordinate: (lat: number, lon: number, autoZoom?: boolean) => void;
+  onChangeHoursAgo: (hoursAgo: number) => void;
 }
 
 interface PlumeProperties {
   fetch_km?: number;
   wind_speed_ms?: number;
   pblh_m?: number;
+  curved?: boolean;
   shells?: {
     mid?: number[][];
     core?: number[][];
@@ -39,7 +42,6 @@ function aqiColor(aqi: number | null): string {
   return "#be123c";
 }
 
-/** Ray-casting point-in-polygon check on [lon, lat] GeoJSON ring. */
 function isPointInPlume(lat: number, lon: number, ring?: number[][]): boolean {
   if (!ring || ring.length < 3) return false;
   let inside = false;
@@ -48,26 +50,23 @@ function isPointInPlume(lat: number, lon: number, ring?: number[][]): boolean {
     const yi = ring[i][1];
     const xj = ring[j][0];
     const yj = ring[j][1];
-    const intersect =
-      yi > lat !== yj > lat && lon < ((xj - xi) * (lat - yi)) / (yj - yi + 1e-12) + xi;
-    if (intersect) inside = !inside;
+    if (yi > lat !== yj > lat && lon < ((xj - xi) * (lat - yi)) / (yj - yi + 1e-12) + xi) {
+      inside = !inside;
+    }
   }
   return inside;
 }
 
-/** Perceptual thermal RGBA lookup for smoothed emission intensity t in [0, 1]. */
 function sampleThermalRgba(t: number): [number, number, number, number] {
   const c = Math.max(0, Math.min(1, t));
-  if (c < 0.08) return [0, 0, 0, 0];
-
+  if (c < 0.06) return [0, 0, 0, 0];
   const stops: Array<[number, number, number, number]> = [
-    [0.08, 14, 116, 144],  // deep teal
-    [0.32, 6, 182, 212],   // cyan glow
-    [0.56, 245, 158, 11],  // warm amber
-    [0.80, 249, 115, 22],  // bright orange
-    [1.00, 244, 63, 94],   // hot rose-coral
+    [0.06, 14, 116, 144],
+    [0.30, 6, 182, 212],
+    [0.54, 245, 158, 11],
+    [0.78, 249, 115, 22],
+    [1.0, 244, 63, 94],
   ];
-
   let lo = stops[0];
   let hi = stops[stops.length - 1];
   for (let i = 0; i < stops.length - 1; i++) {
@@ -78,24 +77,174 @@ function sampleThermalRgba(t: number): [number, number, number, number] {
     }
   }
   const f = (c - lo[0]) / Math.max(hi[0] - lo[0], 1e-6);
-  const r = Math.round(lo[1] + (hi[1] - lo[1]) * f);
-  const g = Math.round(lo[2] + (hi[2] - lo[2]) * f);
-  const b = Math.round(lo[3] + (hi[3] - lo[3]) * f);
-  // Smooth alpha curve: gentle mist on low roads, clear vivid cores on industrial corridors
-  const alphaNorm = Math.pow((c - 0.08) / 0.92, 0.78);
-  const a = Math.round(165 * alphaNorm);
-  return [r, g, b, a];
+  return [
+    Math.round(lo[1] + (hi[1] - lo[1]) * f),
+    Math.round(lo[2] + (hi[2] - lo[2]) * f),
+    Math.round(lo[3] + (hi[3] - lo[3]) * f),
+    Math.round(162 * Math.pow((c - 0.06) / 0.94, 0.78)),
+  ];
 }
 
-/**
- * Convert discrete 0.01 deg grid cells into a bilinearly interpolated,
- * Gaussian-smoothed continuous RGBA overlay texture.
- */
-function buildSmoothedHeatmapOverlay(
+function sampleIndiaAqiRgba(pm25: number): [number, number, number, number] {
+  const stops: Array<[number, number, number, number, number]> = [
+    [5, 22, 163, 74, 68],      // clean green-teal
+    [35, 101, 163, 13, 88],    // lime satisfactory
+    [70, 234, 179, 8, 108],    // amber moderate
+    [120, 249, 115, 22, 128],  // orange poor
+    [195, 239, 68, 68, 148],   // red very poor
+    [300, 190, 18, 60, 165],   // severe crimson
+  ];
+  const v = Math.max(5, Math.min(300, pm25));
+  let lo = stops[0];
+  let hi = stops[stops.length - 1];
+  for (let i = 0; i < stops.length - 1; i++) {
+    if (v >= stops[i][0] && v <= stops[i + 1][0]) {
+      lo = stops[i];
+      hi = stops[i + 1];
+      break;
+    }
+  }
+  const f = (v - lo[0]) / Math.max(hi[0] - lo[0], 1e-6);
+  return [
+    Math.round(lo[1] + (hi[1] - lo[1]) * f),
+    Math.round(lo[2] + (hi[2] - lo[2]) * f),
+    Math.round(lo[3] + (hi[3] - lo[3]) * f),
+    Math.round(lo[4] + (hi[4] - lo[4]) * f),
+  ];
+}
+
+/** Clip HTML5 Canvas to India MultiPolygon rings cleanly in lon/lat box. */
+function clipCanvasToIndia(
+  ctx: CanvasRenderingContext2D,
+  minLon: number,
+  maxLon: number,
+  minLat: number,
+  maxLat: number,
+  w: number,
+  h: number
+): void {
+  const geom = (indiaBoundaryData as { geometry: { type: string; coordinates: number[][][][] } })
+    .geometry;
+  const polys = geom.coordinates;
+  const spanLon = maxLon - minLon;
+  const spanLat = maxLat - minLat;
+
+  ctx.beginPath();
+  for (const poly of polys) {
+    for (const ring of poly) {
+      ring.forEach(([lon, lat], idx) => {
+        const px = ((lon - minLon) / spanLon) * w;
+        const py = ((maxLat - lat) / spanLat) * h;
+        if (idx === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.closePath();
+    }
+  }
+  ctx.clip();
+}
+
+/** Build continuous India PM2.5 heatmap fused from live CPCB + CAMS points, clipped strictly to India. */
+function buildNationalHeatmapOverlay(
+  stations: IndiaStation[],
+  camsPoints: Array<{ lat: number; lon: number; pm2_5: number; dust: number }>
+): { url: string; bounds: L.LatLngBoundsExpression } | null {
+  const validSt = stations.filter(
+    (s) => (s.pm2_5_repaired ?? s.pm2_5) != null && s.latitude >= 6 && s.latitude <= 38
+  );
+  if (validSt.length === 0 && camsPoints.length === 0) return null;
+
+  const minLat = 6.5;
+  const maxLat = 37.5;
+  const minLon = 68.0;
+  const maxLon = 97.5;
+  const W = 260;
+  const H = 260;
+
+  // First render unclipped pixel grid into temp canvas
+  const rawCanvas = document.createElement("canvas");
+  rawCanvas.width = W;
+  rawCanvas.height = H;
+  const rawCtx = rawCanvas.getContext("2d");
+  if (!rawCtx) return null;
+  const img = rawCtx.createImageData(W, H);
+  const px = img.data;
+
+  const stLats = validSt.map((s) => s.latitude);
+  const stLons = validSt.map((s) => s.longitude);
+  const stVals = validSt.map((s) => Number(s.pm2_5_repaired ?? s.pm2_5 ?? 25));
+
+  for (let py = 0; py < H; py++) {
+    const lat = maxLat - (py / (H - 1)) * (maxLat - minLat);
+    for (let pxX = 0; pxX < W; pxX++) {
+      const lon = minLon + (pxX / (W - 1)) * (maxLon - minLon);
+
+      let wStSum = 0;
+      let vStSum = 0;
+      let maxStW = 0;
+      for (let i = 0; i < stVals.length; i++) {
+        const dLat = lat - stLats[i];
+        const dLon = (lon - stLons[i]) * 0.9;
+        const d2 = dLat * dLat + dLon * dLon;
+        if (d2 > 14.0) continue;
+        const w = 1.0 / (d2 + 0.18);
+        wStSum += w;
+        vStSum += w * stVals[i];
+        if (w > maxStW) maxStW = w;
+      }
+
+      let wAqSum = 0;
+      let vAqSum = 0;
+      for (let i = 0; i < camsPoints.length; i++) {
+        const c = camsPoints[i];
+        const dLat = lat - c.lat;
+        const dLon = (lon - c.lon) * 0.9;
+        const d2 = dLat * dLat + dLon * dLon;
+        const w = 1.0 / (d2 + 2.8);
+        wAqSum += w;
+        vAqSum += w * (c.pm2_5 + 0.18 * c.dust);
+      }
+
+      const stEst = wStSum > 0 ? vStSum / wStSum : 35.0;
+      const aqEst = wAqSum > 0 ? vAqSum / wAqSum : stEst;
+      // Smooth spatial blend: CPCB dominates near cities, CAMS fills rural & mountain interiors cleanly
+      const stTrust = Math.min(0.82, maxStW / (maxStW + 1.4));
+      const fused = stTrust * stEst + (1 - stTrust) * aqEst;
+
+      const [r, g, b, a] = sampleIndiaAqiRgba(fused);
+      const idx = (py * W + pxX) * 4;
+      px[idx] = r;
+      px[idx + 1] = g;
+      px[idx + 2] = b;
+      px[idx + 3] = a;
+    }
+  }
+  rawCtx.putImageData(img, 0, 0);
+
+  const outCanvas = document.createElement("canvas");
+  outCanvas.width = W;
+  outCanvas.height = H;
+  const outCtx = outCanvas.getContext("2d");
+  if (!outCtx) return null;
+  outCtx.save();
+  clipCanvasToIndia(outCtx, minLon, maxLon, minLat, maxLat, W, H);
+  outCtx.drawImage(rawCanvas, 0, 0);
+  outCtx.restore();
+
+  return {
+    url: outCanvas.toDataURL("image/png"),
+    bounds: [
+      [minLat, minLon],
+      [maxLat, maxLon],
+    ],
+  };
+}
+
+/** High-resolution 0.01 deg Gaussian-smoothed RGBA overlay with soft cosine border fade. */
+function buildSmoothedCityHeatmap(
   cells: Array<{ midlong: number; midlat: number; pm2_5_tpy: number }>
 ): { url: string; bounds: L.LatLngBoundsExpression; maxTpy: number } | null {
   if (cells.length === 0) return null;
-
   const latSet = Array.from(new Set(cells.map((c) => Number(c.midlat.toFixed(4))))).sort(
     (a, b) => a - b
   );
@@ -123,7 +272,6 @@ function buildSmoothedHeatmapOverlay(
     if (lv > maxLog) maxLog = lv;
   }
 
-  // Two gentle 3x3 Gaussian blur passes eliminate harsh 1 km pixel steps
   let grid = rawGrid;
   for (let pass = 0; pass < 2; pass++) {
     const next = new Float32Array(ny * nx);
@@ -149,7 +297,6 @@ function buildSmoothedHeatmapOverlay(
     grid = next;
   }
 
-  // Bilinearly upsample onto 360x360 smooth RGBA canvas (y=0 maps to maxLat North)
   const outW = 360;
   const outH = 360;
   const canvas = document.createElement("canvas");
@@ -163,11 +310,10 @@ function buildSmoothedHeatmapOverlay(
   const scaleNorm = Math.max(maxLog * 0.88, 1e-6);
 
   const edgeFade = (u: number): number => {
-    const m = 0.08;
+    const m = 0.09;
     const d = Math.min(u, 1 - u);
     if (d >= m) return 1;
-    const t = Math.max(0, d / m);
-    return 0.5 - 0.5 * Math.cos(Math.PI * t);
+    return 0.5 - 0.5 * Math.cos((Math.PI * Math.max(0, d)) / m);
   };
 
   for (let py = 0; py < outH; py++) {
@@ -183,15 +329,11 @@ function buildSmoothedHeatmapOverlay(
       const x1 = Math.min(nx - 1, x0 + 1);
       const fx = gx - x0;
 
-      const v00 = grid[y0 * nx + x0];
-      const v10 = grid[y0 * nx + x1];
-      const v01 = grid[y1 * nx + x0];
-      const v11 = grid[y1 * nx + x1];
       const interp =
-        v00 * (1 - fx) * (1 - fy) +
-        v10 * fx * (1 - fy) +
-        v01 * (1 - fx) * fy +
-        v11 * fx * fy;
+        grid[y0 * nx + x0] * (1 - fx) * (1 - fy) +
+        grid[y0 * nx + x1] * fx * (1 - fy) +
+        grid[y1 * nx + x0] * (1 - fx) * fy +
+        grid[y1 * nx + x1] * fx * fy;
 
       const [r, g, b, a] = sampleThermalRgba(interp / scaleNorm);
       const fade = vyFade * edgeFade(pxX / (outW - 1));
@@ -206,49 +348,111 @@ function buildSmoothedHeatmapOverlay(
 
   const dLat = (latSet[ny - 1] - latSet[0]) / (ny - 1);
   const dLon = (lonSet[nx - 1] - lonSet[0]) / (nx - 1);
-  const bounds: L.LatLngBoundsExpression = [
-    [latSet[0] - dLat * 0.5, lonSet[0] - dLon * 0.5],
-    [latSet[ny - 1] + dLat * 0.5, lonSet[nx - 1] + dLon * 0.5],
-  ];
-  return { url: canvas.toDataURL("image/png"), bounds, maxTpy };
+  return {
+    url: canvas.toDataURL("image/png"),
+    bounds: [
+      [latSet[0] - dLat * 0.5, lonSet[0] - dLon * 0.5],
+      [latSet[ny - 1] + dLat * 0.5, lonSet[nx - 1] + dLon * 0.5],
+    ],
+    maxTpy,
+  };
+}
+
+/** Bilinear lookup inside 6x6 Open-Meteo India wind grid, falling back to local query wind. */
+function sampleWindAtLatLon(
+  lat: number,
+  lon: number,
+  windGrid?: { lats?: number[]; lons?: number[]; u?: number[]; v?: number[] },
+  fallbackU = 1.6,
+  fallbackV = -0.8
+): [number, number] {
+  const lats = windGrid?.lats;
+  const lons = windGrid?.lons;
+  const uArr = windGrid?.u;
+  const vArr = windGrid?.v;
+  if (!lats?.length || !lons?.length || !uArr?.length || !vArr?.length) {
+    return [fallbackU, fallbackV];
+  }
+  const ny = lats.length;
+  const nx = lons.length;
+  const fy = Math.max(0, Math.min(ny - 1, ((lat - lats[0]) / (lats[ny - 1] - lats[0])) * (ny - 1)));
+  const fx = Math.max(0, Math.min(nx - 1, ((lon - lons[0]) / (lons[nx - 1] - lons[0])) * (nx - 1)));
+  const y0 = Math.floor(fy);
+  const y1 = Math.min(ny - 1, y0 + 1);
+  const x0 = Math.floor(fx);
+  const x1 = Math.min(nx - 1, x0 + 1);
+  const dy = fy - y0;
+  const dx = fx - x0;
+
+  const interp = (arr: number[]) =>
+    arr[y0 * nx + x0] * (1 - dx) * (1 - dy) +
+    arr[y0 * nx + x1] * dx * (1 - dy) +
+    arr[y1 * nx + x0] * (1 - dx) * dy +
+    arr[y1 * nx + x1] * dx * dy;
+
+  return [interp(uArr), interp(vArr)];
 }
 
 export function AirshedMap({
-  viewMode,
   health,
   indiaOverview,
   attribution,
   selectedLat,
   selectedLon,
-  focusIndiaTarget,
+  hoursAgo,
+  flyTarget,
   onSelectCoordinate,
-  onSelectIndiaCity,
+  onChangeHoursAgo,
 }: AirshedMapProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const windCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const canvasRendererRef = useRef<L.Canvas | null>(null);
-  const heatmapLayerRef = useRef<L.LayerGroup | null>(null);
+  const borderLayerRef = useRef<L.LayerGroup | null>(null);
+  const nationalHeatRef = useRef<L.LayerGroup | null>(null);
+  const cityHeatRef = useRef<L.LayerGroup | null>(null);
   const markerLayerRef = useRef<L.LayerGroup | null>(null);
   const dynamicLayerRef = useRef<L.LayerGroup | null>(null);
-  const prevViewSignatureRef = useRef<string>("");
 
+  const [mapZoom, setMapZoom] = useState<number>(5);
+  const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [layers, setLayers] = useState({
     heatmap: true,
+    wind: true,
     cone: true,
     stations: true,
     factories: true,
     fires: true,
   });
 
-  const viewModeRef = useRef(viewMode);
-  viewModeRef.current = viewMode;
   const onSelectCoordRef = useRef(onSelectCoordinate);
   onSelectCoordRef.current = onSelectCoordinate;
-  const onSelectIndiaCityRef = useRef(onSelectIndiaCity);
-  onSelectIndiaCityRef.current = onSelectIndiaCity;
+  const windGridRef = useRef(indiaOverview?.wind_grid);
+  windGridRef.current = indiaOverview?.wind_grid;
+  const attrWindRef = useRef<{ u: number; v: number }>({
+    u: attribution?.u_wind ?? 1.5,
+    v: attribution?.v_wind ?? -0.8,
+  });
+  attrWindRef.current = { u: attribution?.u_wind ?? 1.5, v: attribution?.v_wind ?? -0.8 };
+  const zoomRef = useRef(mapZoom);
+  zoomRef.current = mapZoom;
 
-  const smoothedHeatmap = useMemo(
-    () => (health ? buildSmoothedHeatmapOverlay(health.grid_heatmap) : null),
+  // Timeline playback loop (-24h -> Live 0h)
+  useEffect(() => {
+    if (!isPlaying) return;
+    const id = window.setInterval(() => {
+      onChangeHoursAgo(hoursAgo <= 0 ? 24 : hoursAgo - 2);
+    }, 1150);
+    return () => window.clearInterval(id);
+  }, [isPlaying, hoursAgo, onChangeHoursAgo]);
+
+  const nationalHeatmap = useMemo(() => {
+    if (!indiaOverview) return null;
+    return buildNationalHeatmapOverlay(indiaOverview.stations, indiaOverview.cams_points ?? []);
+  }, [indiaOverview]);
+
+  const cityHeatmap = useMemo(
+    () => (health ? buildSmoothedCityHeatmap(health.grid_heatmap) : null),
     [health]
   );
 
@@ -260,16 +464,13 @@ export function AirshedMap({
   }, [attribution]);
 
   const upwindCounts = useMemo(() => {
-    if (!health || !outerPlumeRing) return { factories: 0, fires: 0 };
-    const factories = health.point_sources.filter((p) =>
-      isPointInPlume(p.latitude, p.longitude, outerPlumeRing)
-    ).length;
-    const fires = health.firms_fires.filter((f) =>
-      isPointInPlume(f.latitude, f.longitude, outerPlumeRing)
-    ).length;
+    const culprits = attribution?.upwind_culprits ?? [];
+    const factories = culprits.filter((c) => c.kind === "factory" && c.inside_plume).length;
+    const fires = culprits.filter((c) => c.kind === "fire" && c.inside_plume).length;
     return { factories, fires };
-  }, [health, outerPlumeRing]);
+  }, [attribution]);
 
+  // Initialize ONE unified India Leaflet map
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return;
 
@@ -277,26 +478,36 @@ export function AirshedMap({
     canvasRendererRef.current = renderer;
 
     const map = L.map(containerRef.current, {
-      center: [selectedLat, selectedLon],
-      zoom: 11,
+      center: [21.8, 79.0],
+      zoom: 5,
       zoomControl: true,
       preferCanvas: true,
     });
 
     L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
-      attribution: "&copy; OpenStreetMap · CPCB · Climate TRACE · NASA FIRMS",
+      attribution: "&copy; OpenStreetMap · CPCB · Open-Meteo CAMS · Climate TRACE · FIRMS",
       maxZoom: 18,
       className: "dark-osm-tiles",
     }).addTo(map);
 
-    heatmapLayerRef.current = L.layerGroup().addTo(map);
+    nationalHeatRef.current = L.layerGroup().addTo(map);
+    cityHeatRef.current = L.layerGroup().addTo(map);
+    borderLayerRef.current = L.layerGroup().addTo(map);
     dynamicLayerRef.current = L.layerGroup().addTo(map);
     markerLayerRef.current = L.layerGroup().addTo(map);
 
+    L.geoJSON(indiaBoundaryData as GeoJSON.GeoJsonObject, {
+      style: {
+        color: "rgba(56, 189, 248, 0.35)",
+        weight: 1.2,
+        fill: false,
+      },
+      interactive: false,
+    }).addTo(borderLayerRef.current);
+
+    map.on("zoomend", () => setMapZoom(map.getZoom()));
     map.on("click", (ev: L.LeafletMouseEvent) => {
-      if (viewModeRef.current === "city") {
-        onSelectCoordRef.current(ev.latlng.lat, ev.latlng.lng);
-      }
+      onSelectCoordRef.current(ev.latlng.lat, ev.latlng.lng, false);
     });
 
     mapRef.current = map;
@@ -306,211 +517,293 @@ export function AirshedMap({
     };
   }, []);
 
-  // Re-center viewport when switching between India Overview and City Airshed
+  // Fly smoothly whenever search / city quick-pill updates target
   useEffect(() => {
     const map = mapRef.current;
-    if (!map) return;
+    if (!map || !flyTarget) return;
+    map.flyTo([flyTarget.lat, flyTarget.lon], flyTarget.zoom, { duration: 0.85 });
+  }, [flyTarget]);
 
-    const sig = viewMode === "india" ? "india" : `city:${health?.city ?? "default"}`;
-    if (prevViewSignatureRef.current === sig) return;
-    prevViewSignatureRef.current = sig;
+  // Lightweight animated wind particle streamline overlay synced cleanly with Leaflet viewport
+  useEffect(() => {
+    const canvas = windCanvasRef.current;
+    const map = mapRef.current;
+    if (!canvas || !map) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
 
-    if (viewMode === "india") {
-      map.setView([21.6, 79.2], 5, { animate: true });
-    } else if (health) {
-      map.setView([health.center_lat, health.center_lon], 11, { animate: true });
+    if (!layers.wind) {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      return;
     }
-  }, [viewMode, health?.city, health?.center_lat, health?.center_lon]);
 
-  // Fly to searched Indian city in All-India view
-  useEffect(() => {
-    const map = mapRef.current;
-    if (!map || viewMode !== "india" || !focusIndiaTarget) return;
-    map.setView([focusIndiaTarget.lat, focusIndiaTarget.lon], 9, { animate: true });
-  }, [viewMode, focusIndiaTarget]);
+    const particles = Array.from({ length: 120 }, () => ({
+      x: Math.random() * 800,
+      y: Math.random() * 600,
+      age: Math.floor(Math.random() * 55),
+    }));
 
-  // Render smoothed continuous heatmap texture in City View
+    const syncSize = () => {
+      const sz = map.getSize();
+      if (canvas.width !== sz.x || canvas.height !== sz.y) {
+        canvas.width = sz.x;
+        canvas.height = sz.y;
+      }
+    };
+    const resetParticles = () => {
+      syncSize();
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      for (const p of particles) {
+        p.x = Math.random() * canvas.width;
+        p.y = Math.random() * canvas.height;
+        p.age = Math.floor(Math.random() * 45);
+      }
+    };
+
+    syncSize();
+    map.on("move", resetParticles);
+    map.on("resize", resetParticles);
+
+    let rafId = 0;
+    const step = () => {
+      if (canvas.width > 0 && canvas.height > 0) {
+        ctx.fillStyle = "rgba(8, 12, 22, 0.08)";
+        ctx.globalCompositeOperation = "destination-out";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.globalCompositeOperation = "source-over";
+        ctx.strokeStyle = "rgba(165, 243, 252, 0.42)";
+        ctx.lineWidth = 1.15;
+
+        const wg = windGridRef.current;
+        const locW = attrWindRef.current;
+        const isLocalZoom = zoomRef.current >= 9;
+
+        for (const p of particles) {
+          if (p.age > 55 || p.x < 0 || p.x > canvas.width || p.y < 0 || p.y > canvas.height) {
+            p.x = Math.random() * canvas.width;
+            p.y = Math.random() * canvas.height;
+            p.age = 0;
+          }
+          const ll = map.containerPointToLatLng([p.x, p.y]);
+          const [gu, gv] = sampleWindAtLatLon(ll.lat, ll.lng, wg, locW.u, locW.v);
+          // Smooth local wind dominance when zoomed into an urban airshed
+          const u = isLocalZoom ? 0.65 * locW.u + 0.35 * gu : gu;
+          const v = isLocalZoom ? 0.65 * locW.v + 0.35 * gv : gv;
+          const speedScale = isLocalZoom ? 0.55 : 0.38;
+          const nx = p.x + u * speedScale;
+          const ny = p.y - v * speedScale;
+
+          ctx.beginPath();
+          ctx.moveTo(p.x, p.y);
+          ctx.lineTo(nx, ny);
+          ctx.stroke();
+
+          p.x = nx;
+          p.y = ny;
+          p.age += 1;
+        }
+      }
+      rafId = window.requestAnimationFrame(step);
+    };
+    rafId = window.requestAnimationFrame(step);
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      map.off("move", resetParticles);
+      map.off("resize", resetParticles);
+    };
+  }, [layers.wind]);
+
+  // Continuous All-India Heatmap (always active under India borders)
   useEffect(() => {
-    const heatGroup = heatmapLayerRef.current;
-    if (!heatGroup) return;
-    heatGroup.clearLayers();
-    if (viewMode !== "city" || !layers.heatmap || !smoothedHeatmap) return;
-    L.imageOverlay(smoothedHeatmap.url, smoothedHeatmap.bounds, {
-      opacity: 0.92,
+    const group = nationalHeatRef.current;
+    if (!group) return;
+    group.clearLayers();
+    if (!layers.heatmap || !nationalHeatmap) return;
+    L.imageOverlay(nationalHeatmap.url, nationalHeatmap.bounds, {
+      opacity: mapZoom >= 10 && attribution?.resolution_tier === "airshed_0.01deg" ? 0.25 : 0.85,
       interactive: false,
-    }).addTo(heatGroup);
-  }, [viewMode, layers.heatmap, smoothedHeatmap]);
+    }).addTo(group);
+  }, [layers.heatmap, nationalHeatmap, mapZoom, attribution?.resolution_tier]);
 
-  // Render markers (stations, upwind-highlighted factories, fires, India hubs)
+  // High-resolution 0.01 deg city emission heatmap smoothly fades in at zoom >= 9 inside prebuilt metros
+  useEffect(() => {
+    const group = cityHeatRef.current;
+    if (!group) return;
+    group.clearLayers();
+    if (!layers.heatmap || !cityHeatmap || mapZoom < 9) return;
+    if (attribution?.resolution_tier !== "airshed_0.01deg") return;
+    L.imageOverlay(cityHeatmap.url, cityHeatmap.bounds, {
+      opacity: 0.9,
+      interactive: false,
+    }).addTo(group);
+  }, [layers.heatmap, cityHeatmap, mapZoom, attribution?.resolution_tier]);
+
+  // Seamless marker layer across zoom levels (India-wide + high-res metro overlay)
   useEffect(() => {
     const group = markerLayerRef.current;
     const renderer = canvasRendererRef.current;
     if (!group || !renderer) return;
     group.clearLayers();
 
-    if (viewMode === "india") {
-      if (!indiaOverview) return;
+    const insideTrainedMetro =
+      mapZoom >= 9 && attribution?.resolution_tier === "airshed_0.01deg" && health != null;
 
+    if (insideTrainedMetro && health) {
       if (layers.factories) {
-        for (const pt of indiaOverview.point_sources) {
+        for (const pt of health.point_sources) {
+          const inside = isPointInPlume(pt.latitude, pt.longitude, outerPlumeRing);
+          const baseR = Math.min(8.5, 4 + Math.log10(Math.max(pt.emissions_tpy, 10)));
           L.circleMarker([pt.latitude, pt.longitude], {
             renderer,
-            radius: 3.4,
-            color: "#f59e0b",
-            fillColor: "#fbbf24",
-            fillOpacity: 0.55,
-            weight: 1,
+            radius: inside ? baseR + 1.6 : baseR,
+            color: inside ? "#fef08a" : "#f59e0b",
+            fillColor: inside ? "#f59e0b" : "#fbbf24",
+            fillOpacity: outerPlumeRing ? (inside ? 0.96 : 0.42) : 0.78,
+            weight: inside ? 2.2 : 1.2,
           })
             .bindPopup(
-              `<strong>${pt.name}</strong><br/>Climate TRACE: ${pt.sector}<br/>PM2.5: ${pt.emissions_tpy.toFixed(1)} t/yr`
+              `<strong>${pt.name}</strong>${inside ? ` <span style="color:#38bdf8">[Upwind]</span>` : ""}` +
+                `<br/>${pt.sector} · ${pt.emissions_tpy.toFixed(1)} t/yr PM2.5`
             )
             .addTo(group);
         }
       }
 
       if (layers.fires) {
-        for (const fire of indiaOverview.firms_fires) {
+        for (const fire of health.firms_fires) {
+          const inside = isPointInPlume(fire.latitude, fire.longitude, outerPlumeRing);
           L.circleMarker([fire.latitude, fire.longitude], {
             renderer,
-            radius: 2.8,
-            color: "#f43f5e",
+            radius: inside ? 5.2 : 3.6,
+            color: inside ? "#fecdd3" : "#ef4444",
             fillColor: "#f43f5e",
-            fillOpacity: 0.68,
-            weight: 1,
+            fillOpacity: outerPlumeRing ? (inside ? 0.95 : 0.45) : 0.85,
+            weight: inside ? 1.8 : 1,
           })
-            .bindPopup(`NASA FIRMS Fire<br/>FRP: ${fire.frp.toFixed(1)} MW<br/>Date: ${fire.acq_date}`)
+            .bindPopup(`NASA FIRMS Fire · FRP ${fire.frp} MW · ${fire.acq_date}`)
             .addTo(group);
         }
       }
 
       if (layers.stations) {
-        // Draw low-AQI first so severe stations stay visible on top
-        const ordered = [...indiaOverview.stations].sort((a, b) => (a.aqi ?? -1) - (b.aqi ?? -1));
-        for (const st of ordered) {
-          const col = aqiColor(st.aqi);
+        for (const st of health.stations) {
+          const isRepaired = st.status === "repaired";
           L.circleMarker([st.latitude, st.longitude], {
             renderer,
-            radius: 4.8,
-            color: "#090d16",
-            fillColor: col,
-            fillOpacity: 0.92,
-            weight: 1.1,
+            radius: 5.5,
+            color: isRepaired ? "#fbbf24" : "#ffffff",
+            fillColor: isRepaired ? "#f59e0b" : "#38bdf8",
+            fillOpacity: 0.96,
+            weight: isRepaired ? 2.4 : 1.8,
           })
             .bindPopup(
-              `<strong>${st.station_name ?? st.station_id ?? "CPCB Station"}</strong><br/>` +
-                `${st.city}${st.state ? `, ${st.state}` : ""}<br/>` +
-                `PM2.5: <b>${st.pm2_5 != null ? `${st.pm2_5} µg/m³` : "N/A"}</b>` +
-                `${st.aqi != null ? ` · AQI ${st.aqi} (${st.aqi_category})` : ""}<br/>` +
-                `<small>Open CPCB RSS Feed · No API key required</small>`
+              `<strong>${st.station_id}</strong>${isRepaired ? " (Auto-Repaired)" : ""}` +
+                `<br/>PM2.5: ${st.pm2_5_cleaned} µg/m³`
             )
             .addTo(group);
         }
       }
-
-      for (const hub of indiaOverview.cities) {
-        if (hub.trained) {
-          L.circleMarker([hub.center_lat, hub.center_lon], {
-            renderer,
-            radius: 15,
-            color: "#38bdf8",
-            fillColor: "#38bdf8",
-            fillOpacity: 0.16,
-            weight: 1.5,
-            interactive: false,
-          }).addTo(group);
-        }
-        const hubColor = hub.trained ? "#38bdf8" : "#94a3b8";
-        const marker = L.circleMarker([hub.center_lat, hub.center_lon], {
-          renderer,
-          radius: hub.trained ? 9 : 6.5,
-          color: "#ffffff",
-          fillColor: hubColor,
-          fillOpacity: 0.96,
-          weight: hub.trained ? 2.5 : 1.5,
-        });
-
-        const label = hub.trained
-          ? `${hub.city} · ${hub.mean_pm25 != null ? `${hub.mean_pm25} µg/m³` : "Ready"} (Click for 5-Stage)`
-          : `${hub.city} · Live CPCB (${hub.station_count} stns)`;
-        marker.bindTooltip(label, { direction: "top", offset: [0, -7] });
-        marker.on("click", () => {
-          if (hub.trained) onSelectIndiaCityRef.current(hub.city);
-          else marker.openPopup();
-        });
-        marker.bindPopup(
-          `<strong>${hub.city} Airshed</strong><br/>` +
-            `Live CPCB Stations: ${hub.station_count} (0 API keys)<br/>` +
-            `Mean PM2.5: ${hub.mean_pm25 != null ? `${hub.mean_pm25} µg/m³ (AQI ${hub.aqi})` : "N/A"}`
-        );
-        marker.addTo(group);
-      }
       return;
     }
 
-    if (!health) return;
+    if (!indiaOverview) return;
 
     if (layers.factories) {
-      for (const pt of health.point_sources) {
+      for (const pt of indiaOverview.point_sources) {
         const inside = isPointInPlume(pt.latitude, pt.longitude, outerPlumeRing);
-        const baseR = Math.min(8.5, 4 + Math.log10(Math.max(pt.emissions_tpy, 10)));
         L.circleMarker([pt.latitude, pt.longitude], {
           renderer,
-          radius: inside ? baseR + 1.5 : baseR,
+          radius: inside ? 5.5 : 3.2,
           color: inside ? "#fef08a" : "#f59e0b",
-          fillColor: inside ? "#f59e0b" : "#fbbf24",
-          fillOpacity: outerPlumeRing ? (inside ? 0.95 : 0.42) : 0.78,
-          weight: inside ? 2.2 : 1.2,
+          fillColor: "#fbbf24",
+          fillOpacity: inside ? 0.95 : 0.52,
+          weight: inside ? 2 : 1,
         })
           .bindPopup(
-            `<strong>${pt.name}</strong>${inside ? ` <span style="color:#38bdf8">[Upwind of Receptor]</span>` : ""}` +
-              `<br/>Sector: ${pt.sector} (${pt.subsector})<br/>PM2.5: ${pt.emissions_tpy.toFixed(1)} t/yr`
+            `<strong>${pt.name}</strong>${inside ? ` <span style="color:#38bdf8">[Upwind]</span>` : ""}` +
+              `<br/>Climate TRACE: ${pt.sector} · ${pt.emissions_tpy.toFixed(0)} t/yr`
           )
           .addTo(group);
       }
     }
 
     if (layers.fires) {
-      for (const fire of health.firms_fires) {
+      for (const fire of indiaOverview.firms_fires) {
         const inside = isPointInPlume(fire.latitude, fire.longitude, outerPlumeRing);
         L.circleMarker([fire.latitude, fire.longitude], {
           renderer,
-          radius: inside ? 5.2 : 3.6,
-          color: inside ? "#fecdd3" : "#ef4444",
+          radius: inside ? 4.8 : 2.8,
+          color: inside ? "#fecdd3" : "#f43f5e",
           fillColor: "#f43f5e",
-          fillOpacity: outerPlumeRing ? (inside ? 0.95 : 0.45) : 0.85,
-          weight: inside ? 1.8 : 1,
+          fillOpacity: inside ? 0.95 : 0.65,
+          weight: 1,
         })
-          .bindPopup(
-            `Active Fire (FIRMS)${inside ? ` <span style="color:#fda4af">[Upwind]</span>` : ""}<br/>FRP: ${fire.frp} MW<br/>Date: ${fire.acq_date}`
-          )
+          .bindPopup(`NASA FIRMS Fire · FRP ${fire.frp.toFixed(1)} MW · ${fire.acq_date}`)
           .addTo(group);
       }
     }
 
     if (layers.stations) {
-      for (const st of health.stations) {
+      const ordered = [...indiaOverview.stations].sort((a, b) => (a.aqi ?? -1) - (b.aqi ?? -1));
+      for (const st of ordered) {
+        const isRepaired = st.status === "repaired";
+        const col = aqiColor(st.aqi);
         L.circleMarker([st.latitude, st.longitude], {
           renderer,
-          radius: 5.5,
-          color: "#ffffff",
-          fillColor: "#38bdf8",
-          fillOpacity: 0.96,
-          weight: 1.8,
+          radius: mapZoom >= 8 ? 5.4 : 4.2,
+          color: isRepaired ? "#fbbf24" : "#080c16",
+          fillColor: col,
+          fillOpacity: 0.92,
+          weight: isRepaired ? 2.1 : 1.0,
         })
           .bindPopup(
-            `<strong>${st.station_id}</strong><br/>Cleaned PM2.5: ${st.pm2_5_cleaned} µg/m³<br/>Regional drift: ${st.c_regional_pred} µg/m³`
+            `<strong>${st.station_name ?? st.station_id ?? "CPCB Station"}</strong>` +
+              `${isRepaired ? " <span style='color:#fbbf24'>[Auto-Repaired]</span>" : ""}<br/>` +
+              `${st.city}${st.state ? `, ${st.state}` : ""}<br/>` +
+              `PM2.5: <b>${(st.pm2_5_repaired ?? st.pm2_5) ?? "N/A"} µg/m³</b>` +
+              `${st.aqi != null ? ` · AQI ${st.aqi} (${st.aqi_category})` : ""}`
           )
           .addTo(group);
       }
     }
-  }, [viewMode, health, indiaOverview, outerPlumeRing, layers.factories, layers.fires, layers.stations]);
 
-  // Render smooth Gaussian-plume shells + animated trajectory + clicked receptor pin
+    // Show clickable 0.01 deg prebuilt airshed rings when zoomed out
+    if (mapZoom < 9) {
+      for (const hub of indiaOverview.cities) {
+        if (!hub.trained) continue;
+        L.circleMarker([hub.center_lat, hub.center_lon], {
+          renderer,
+          radius: 11,
+          color: "#38bdf8",
+          fillColor: "#38bdf8",
+          fillOpacity: 0.18,
+          weight: 1.8,
+        })
+          .bindTooltip(`${hub.city} · 0.01° High-Res Airshed (Click to zoom)`, {
+            direction: "top",
+            offset: [0, -8],
+          })
+          .on("click", () => onSelectCoordRef.current(hub.center_lat, hub.center_lon, true))
+          .addTo(group);
+      }
+    }
+  }, [
+    indiaOverview,
+    health,
+    attribution?.resolution_tier,
+    mapZoom,
+    outerPlumeRing,
+    layers.factories,
+    layers.fires,
+    layers.stations,
+  ]);
+
+  // Curved / Gaussian 3-shell dynamic plume cone & glowing clicked receptor
   useEffect(() => {
     const group = dynamicLayerRef.current;
     if (!group) return;
     group.clearLayers();
-    if (viewMode !== "city") return;
 
     if (layers.cone && attribution?.upwind_plume_geojson) {
       const props = (attribution.upwind_plume_geojson.properties ?? {}) as PlumeProperties;
@@ -521,10 +814,10 @@ export function AirshedMap({
         L.polygon(toLatLngs(outerPlumeRing), {
           color: "#38bdf8",
           weight: 1.4,
-          opacity: 0.72,
+          opacity: 0.78,
           dashArray: "5 5",
           fillColor: "#0284c7",
-          fillOpacity: 0.09,
+          fillOpacity: 0.1,
           interactive: false,
         }).addTo(group);
       }
@@ -532,7 +825,7 @@ export function AirshedMap({
         L.polygon(toLatLngs(props.shells.mid), {
           stroke: false,
           fillColor: "#38bdf8",
-          fillOpacity: 0.14,
+          fillOpacity: 0.15,
           interactive: false,
         }).addTo(group);
       }
@@ -540,7 +833,7 @@ export function AirshedMap({
         L.polygon(toLatLngs(props.shells.core), {
           stroke: false,
           fillColor: "#67e8f9",
-          fillOpacity: 0.19,
+          fillOpacity: 0.2,
           interactive: false,
         }).addTo(group);
       }
@@ -551,43 +844,43 @@ export function AirshedMap({
       ];
       L.polyline(linePts, {
         color: "#67e8f9",
-        weight: 2.2,
-        opacity: 0.9,
+        weight: 2.3,
+        opacity: 0.92,
         className: "plume-flow-line",
         interactive: false,
       }).addTo(group);
 
-      // Subtle chevron arrowhead anchored just upwind of receptor
-      const [tail, head] = linePts;
-      const ang = Math.atan2(head[0] - tail[0], head[1] - tail[1]);
-      const headLen = 0.011;
-      const w1: [number, number] = [
-        head[0] - headLen * Math.sin(ang - 0.52),
-        head[1] - headLen * Math.cos(ang - 0.52),
-      ];
-      const w2: [number, number] = [
-        head[0] - headLen * Math.sin(ang + 0.52),
-        head[1] - headLen * Math.cos(ang + 0.52),
-      ];
-      L.polyline([w1, head, w2], {
-        color: "#cffafe",
-        weight: 2.2,
-        opacity: 0.95,
-        interactive: false,
-      }).addTo(group);
+      if (linePts.length >= 2) {
+        const tail = linePts[linePts.length - 2];
+        const head = linePts[linePts.length - 1];
+        const ang = Math.atan2(head[0] - tail[0], head[1] - tail[1]);
+        const headLen = mapZoom < 7 ? 0.08 : 0.011;
+        L.polyline(
+          [
+            [head[0] - headLen * Math.sin(ang - 0.52), head[1] - headLen * Math.cos(ang - 0.52)],
+            head,
+            [head[0] - headLen * Math.sin(ang + 0.52), head[1] - headLen * Math.cos(ang + 0.52)],
+          ],
+          {
+            color: "#cffafe",
+            weight: 2.3,
+            opacity: 0.95,
+            interactive: false,
+          }
+        ).addTo(group);
+      }
     }
 
-    // Outer glow halo around selected receptor pin
     L.circleMarker([selectedLat, selectedLon], {
-      radius: 14,
+      radius: 13,
       stroke: false,
       fillColor: "#22c55e",
-      fillOpacity: 0.25,
+      fillOpacity: 0.26,
       interactive: false,
     }).addTo(group);
 
     L.circleMarker([selectedLat, selectedLon], {
-      radius: 7.5,
+      radius: 7,
       color: "#ffffff",
       fillColor: "#22c55e",
       fillOpacity: 0.98,
@@ -595,12 +888,12 @@ export function AirshedMap({
     })
       .bindTooltip(
         attribution
-          ? `${attribution.total_pm25_ug.toFixed(1)} µg/m³ · AQI ${attribution.aqi}`
+          ? `${attribution.city}: ${attribution.total_pm25_ug.toFixed(1)} µg/m³ · AQI ${attribution.aqi}`
           : "Selected receptor",
         { permanent: true, direction: "top", offset: [0, -10], className: "receptor-tooltip" }
       )
       .addTo(group);
-  }, [viewMode, layers.cone, attribution, outerPlumeRing, selectedLat, selectedLon]);
+  }, [layers.cone, attribution, outerPlumeRing, selectedLat, selectedLon, mapZoom]);
 
   const toggleLayer = (key: keyof typeof layers) =>
     setLayers((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -611,29 +904,32 @@ export function AirshedMap({
     <div className="card map-card">
       <div className="card-header">
         <h2>
-          {viewMode === "india"
-            ? "All-India Live Air Quality (0 API Keys)"
-            : `${health?.city ?? "City"} 0.01° Smoothed Airshed & Plume`}
+          {attribution?.resolution_tier === "airshed_0.01deg" && mapZoom >= 9
+            ? `${attribution.city} 0.01° Airshed & Curved Plume`
+            : "All-India Air Quality & Wind Plume"}
         </h2>
         <div className="layer-toggles">
-          {viewMode === "city" && (
-            <>
-              <button
-                type="button"
-                className={`chip-toggle ${layers.heatmap ? "active" : ""}`}
-                onClick={() => toggleLayer("heatmap")}
-              >
-                Heatmap
-              </button>
-              <button
-                type="button"
-                className={`chip-toggle ${layers.cone ? "active" : ""}`}
-                onClick={() => toggleLayer("cone")}
-              >
-                Plume Cone
-              </button>
-            </>
-          )}
+          <button
+            type="button"
+            className={`chip-toggle ${layers.heatmap ? "active" : ""}`}
+            onClick={() => toggleLayer("heatmap")}
+          >
+            Heatmap
+          </button>
+          <button
+            type="button"
+            className={`chip-toggle ${layers.wind ? "active" : ""}`}
+            onClick={() => toggleLayer("wind")}
+          >
+            Wind Flow
+          </button>
+          <button
+            type="button"
+            className={`chip-toggle ${layers.cone ? "active" : ""}`}
+            onClick={() => toggleLayer("cone")}
+          >
+            Plume Cone
+          </button>
           <button
             type="button"
             className={`chip-toggle ${layers.stations ? "active" : ""}`}
@@ -660,13 +956,16 @@ export function AirshedMap({
 
       <div className="map-stage">
         <div ref={containerRef} className="map-container" />
-        {viewMode === "city" && attribution && (
+        <canvas ref={windCanvasRef} className="wind-canvas" />
+        {attribution && (
           <div className="map-hud-pill">
             <span>
-              {selectedLat.toFixed(4)}°N, {selectedLon.toFixed(4)}°E
+              {selectedLat.toFixed(3)}°N, {selectedLon.toFixed(3)}°E
             </span>
             {plumeProps.fetch_km != null && (
-              <span>· Fetch {plumeProps.fetch_km.toFixed(0)} km</span>
+              <span>
+                · {plumeProps.curved ? "Curved" : "Smooth"} Fetch {plumeProps.fetch_km.toFixed(0)} km
+              </span>
             )}
             {(upwindCounts.factories > 0 || upwindCounts.fires > 0) && (
               <span className="hud-highlight">
@@ -677,66 +976,51 @@ export function AirshedMap({
         )}
       </div>
 
-      {viewMode === "india" ? (
-        <div className="map-legend">
-          <span>
-            <span className="legend-dot" style={{ background: "#22c55e" }} />
-            Good (0–50)
-          </span>
-          <span>
-            <span className="legend-dot" style={{ background: "#84cc16" }} />
-            Satisfactory (51–100)
-          </span>
-          <span>
-            <span className="legend-dot" style={{ background: "#eab308" }} />
-            Moderate (101–200)
-          </span>
-          <span>
-            <span className="legend-dot" style={{ background: "#f97316" }} />
-            Poor (201–300)
-          </span>
-          <span>
-            <span className="legend-dot" style={{ background: "#ef4444" }} />
-            Very Poor / Severe (301+)
-          </span>
-          <span>
-            <span className="legend-dot" style={{ background: "#38bdf8" }} />
-            5-Stage Hub (Click)
-          </span>
-          <span>
-            <span className="legend-dot" style={{ background: "#fbbf24" }} />
-            Climate TRACE
-          </span>
-          <span>
-            <span className="legend-dot" style={{ background: "#f43f5e" }} />
-            NASA FIRMS Fires
-          </span>
-        </div>
-      ) : (
-        <div className="map-legend">
-          <span className="colorbar-wrap">
-            <span>Prior PM2.5</span>
-            <span className="colorbar-bar" />
-            <span>{smoothedHeatmap ? `${Math.round(smoothedHeatmap.maxTpy)} t/yr` : "High"}</span>
-          </span>
-          <span>
-            <span className="legend-dot" style={{ background: "#22c55e" }} />
-            Receptor &amp; Plume
-          </span>
-          <span>
-            <span className="legend-dot" style={{ background: "#38bdf8" }} />
-            CPCB ({health?.station_count ?? 0})
-          </span>
-          <span>
-            <span className="legend-dot" style={{ background: "#fbbf24" }} />
-            Factories
-          </span>
-          <span>
-            <span className="legend-dot" style={{ background: "#f43f5e" }} />
-            FIRMS Fires
-          </span>
-        </div>
-      )}
+      <div className="timeline-bar">
+        <button
+          type="button"
+          className={`btn-xs ${isPlaying ? "btn-primary" : ""}`}
+          onClick={() => setIsPlaying((p) => !p)}
+        >
+          {isPlaying ? "⏸ Pause" : "▶ Play 24h"}
+        </button>
+        <input
+          type="range"
+          min={-24}
+          max={0}
+          step={1}
+          value={-hoursAgo}
+          onChange={(e) => {
+            setIsPlaying(false);
+            onChangeHoursAgo(-parseInt(e.target.value, 10));
+          }}
+        />
+        <span className="badge">{hoursAgo === 0 ? "Now (LIVE)" : `-${hoursAgo}h ago`}</span>
+      </div>
+
+      <div className="map-legend">
+        <span className="colorbar-wrap">
+          <span>PM2.5</span>
+          <span className="colorbar-bar-aqi" />
+          <span>250+ µg/m³</span>
+        </span>
+        <span>
+          <span className="legend-dot" style={{ background: "#22c55e" }} />
+          Clicked Pin
+        </span>
+        <span>
+          <span className="legend-dot" style={{ background: "#38bdf8" }} />
+          0.01° Hub / CPCB
+        </span>
+        <span>
+          <span className="legend-dot" style={{ background: "#fbbf24" }} />
+          Plant / Repaired
+        </span>
+        <span>
+          <span className="legend-dot" style={{ background: "#f43f5e" }} />
+          FIRMS Fire
+        </span>
+      </div>
     </div>
   );
 }

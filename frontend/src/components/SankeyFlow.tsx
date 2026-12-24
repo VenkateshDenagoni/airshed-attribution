@@ -97,7 +97,7 @@ export function SankeyFlow({ nodes, links, titleSuffix, onSelectLink }: SankeyFl
         {
           type: "sankey",
           left: 8,
-          right: 172,
+          right: 158,
           top: 8,
           bottom: 8,
           nodeWidth: 12,

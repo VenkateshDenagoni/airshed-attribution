@@ -63,6 +63,18 @@ def test_upwind_plume_geojson_valid_polygon() -> None:
     lons = [pt[0] for pt in coords]
     assert min(lons) < 78.45
 
+    curved = build_upwind_plume_geojson(
+        lat=17.45,
+        lon=78.45,
+        u_ms=1.0,
+        v_ms=2.5,
+        pblh_m=500.0,
+        wind_history_uv=[(3.0, 0.0), (2.2, 1.5), (1.4, 2.2), (1.0, 2.5)],
+    )
+    assert curved["properties"]["curved"] is True
+    assert len(curved["properties"]["centerline"]) >= 10
+    assert curved["geometry"]["coordinates"][0][0] == curved["geometry"]["coordinates"][0][-1]
+
 
 def test_map_assimilator_recovers_clean_synthetic_multipliers() -> None:
     grid_df = pd.DataFrame(

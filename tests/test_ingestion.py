@@ -25,6 +25,24 @@ def test_sqlite_ttl_cache_roundtrip(tmp_path: Path) -> None:
     assert cache.get("k1") == {"station": "Sanathnagar", "pm2_5": 88.5}
     assert cache.get("k1", ttl_seconds=-1) is None
 
+    inserted = cache.record_live_history(
+        [
+            {
+                "station_id": "site_1",
+                "city": "Delhi",
+                "timestamp_utc": "2026-12-24T12:00:00+00:00",
+                "pm2_5": 185.0,
+                "pm10": 260.0,
+                "no2": 48.0,
+                "so2": 14.0,
+            }
+        ]
+    )
+    assert inserted == 1
+    hist = cache.get_recent_station_history(["site_1"], hours=24)
+    assert len(hist) == 1
+    assert float(hist.iloc[0]["pm2_5"]) == 185.0
+
 
 def test_cpcb_timestamp_ist_to_utc() -> None:
     utc_iso = _parse_cpcb_timestamp_utc("24-12-2026 15:00:00")

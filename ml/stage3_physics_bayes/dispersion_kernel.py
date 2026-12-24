@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -255,8 +256,9 @@ def build_upwind_plume_geojson(
     pblh_m: float = 500.0,
     half_angle_deg: float = 24.0,
     n_arc_points: int = 44,
+    wind_history_uv: Sequence[tuple[float, float]] | None = None,
 ) -> dict[str, Any]:
-    """Construct a smooth Gaussian-teardrop upwind footprint GeoJSON around (lat, lon)."""
+    """Construct a curved (when history given) or smooth Gaussian-teardrop upwind footprint."""
     wind_spd = float(math.hypot(u_ms, v_ms))
     fetch_km = float(np.clip(max(wind_spd * 3.6 * 3.0, 9.0), 9.0, 42.0))
     if wind_spd > 0.15:
@@ -270,14 +272,73 @@ def build_upwind_plume_geojson(
     max_half_w = max(1.6, fetch_km * math.tan(math.radians(half_angle_deg)) * 0.78 * pbl_factor)
     n_pts = max(24, int(n_arc_points))
 
-    outer_ring = _plume_ring(lat, lon, ux, uy, fetch_km, max_half_w, 1.0, n_pts)
-    mid_ring = _plume_ring(lat, lon, ux, uy, fetch_km, max_half_w, 0.68, n_pts)
-    core_ring = _plume_ring(lat, lon, ux, uy, fetch_km, max_half_w, 0.38, n_pts)
-
     km_per_deg_lat = METERS_PER_DEG_LAT / 1000.0
     km_per_deg_lon = max(km_per_deg_lat * math.cos(math.radians(lat)), 1e-6)
-    tail_lon = round(lon + (fetch_km * 0.92 * ux) / km_per_deg_lon, 6)
-    tail_lat = round(lat + (fetch_km * 0.92 * uy) / km_per_deg_lat, 6)
+
+    # Curved spine trajectory using trailing hourly winds when winds shifted over time
+    if wind_history_uv and len(wind_history_uv) >= 3:
+        hist = list(wind_history_uv[-12:])[::-1]
+        spine_x = [0.0]
+        spine_y = [0.0]
+        for hu, hv in hist:
+            sp = max(math.hypot(hu, hv), 0.7)
+            step_km = min(max(sp * 3.6, 1.8), 5.0)
+            b_ang = math.atan2(-hv, -hu) if sp > 0.15 else base_angle
+            spine_x.append(spine_x[-1] + step_km * math.cos(b_ang))
+            spine_y.append(spine_y[-1] + step_km * math.sin(b_ang))
+
+        sx = np.asarray(spine_x, dtype=np.float64)
+        sy = np.asarray(spine_y, dtype=np.float64)
+        seg_lens = np.hypot(np.diff(sx), np.diff(sy))
+        tot_len = max(float(np.sum(seg_lens)), 1e-6)
+        sx = sx * (fetch_km / tot_len)
+        sy = sy * (fetch_km / tot_len)
+        cum = np.concatenate([[0.0], np.cumsum(np.hypot(np.diff(sx), np.diff(sy)))])
+        t_nodes = np.linspace(0.0, cum[-1], 22)
+        cx = np.interp(t_nodes, cum, sx)
+        cy = np.interp(t_nodes, cum, sy)
+
+        tx = np.gradient(cx)
+        ty = np.gradient(cy)
+        tn = np.maximum(np.hypot(tx, ty), 1e-6)
+        nx = -ty / tn
+        ny = tx / tn
+
+        def curved_shell(scale: float) -> list[list[float]]:
+            s_frac = np.linspace(0.0, 1.0, len(cx))
+            half_w = scale * max_half_w * (0.20 + 0.80 * np.sin(np.pi * (s_frac**0.72)))
+            left_pts: list[list[float]] = []
+            right_pts: list[list[float]] = []
+            for j in range(len(cx)):
+                back = -0.45 * scale if j == 0 else 0.0
+                px_l = cx[j] + back * (tx[j] / tn[j]) + half_w[j] * nx[j]
+                py_l = cy[j] + back * (ty[j] / tn[j]) + half_w[j] * ny[j]
+                px_r = cx[j] + back * (tx[j] / tn[j]) - half_w[j] * nx[j]
+                py_r = cy[j] + back * (ty[j] / tn[j]) - half_w[j] * ny[j]
+                left_pts.append(
+                    [round(lon + px_l / km_per_deg_lon, 6), round(lat + py_l / km_per_deg_lat, 6)]
+                )
+                right_pts.append(
+                    [round(lon + px_r / km_per_deg_lon, 6), round(lat + py_r / km_per_deg_lat, 6)]
+                )
+            ring = left_pts + right_pts[::-1]
+            ring.append(ring[0])
+            return ring
+
+        outer_ring = curved_shell(1.0)
+        mid_ring = curved_shell(0.68)
+        core_ring = curved_shell(0.38)
+        centerline = [
+            [round(lat + float(cy[k]) / km_per_deg_lat, 6), round(lon + float(cx[k]) / km_per_deg_lon, 6)]
+            for k in range(len(cx) - 1, -1, -1)
+        ]
+    else:
+        outer_ring = _plume_ring(lat, lon, ux, uy, fetch_km, max_half_w, 1.0, n_pts)
+        mid_ring = _plume_ring(lat, lon, ux, uy, fetch_km, max_half_w, 0.68, n_pts)
+        core_ring = _plume_ring(lat, lon, ux, uy, fetch_km, max_half_w, 0.38, n_pts)
+        tail_lon = round(lon + (fetch_km * 0.92 * ux) / km_per_deg_lon, 6)
+        tail_lat = round(lat + (fetch_km * 0.92 * uy) / km_per_deg_lat, 6)
+        centerline = [[tail_lat, tail_lon], [round(lat, 6), round(lon, 6)]]
 
     return {
         "type": "Feature",
@@ -286,11 +347,12 @@ def build_upwind_plume_geojson(
             "wind_speed_ms": round(wind_spd, 2),
             "pblh_m": round(float(pblh_m), 1),
             "half_angle_deg": half_angle_deg,
+            "curved": bool(wind_history_uv and len(wind_history_uv) >= 3),
             "shells": {
                 "mid": mid_ring,
                 "core": core_ring,
             },
-            "centerline": [[tail_lat, tail_lon], [round(lat, 6), round(lon, 6)]],
+            "centerline": centerline,
         },
         "geometry": {
             "type": "Polygon",
