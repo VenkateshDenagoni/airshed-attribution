@@ -106,6 +106,16 @@ export function PolicySliders({
             {simulation.delta_pct.toFixed(1)}%, AQI {simulation.delta_aqi >= 0 ? "+" : ""}
             {simulation.delta_aqi})
           </span>
+          {(simulation.baseline_sectors_ug.regional ?? 0) / Math.max(simulation.baseline_pm25, 1) > 0.72 &&
+            Math.abs(simulation.delta_pct) > 0 &&
+            Math.abs(simulation.delta_pct) < 5 && (
+              <span className="drift-hint">
+                {Math.round(
+                  ((simulation.baseline_sectors_ug.regional ?? 0) / Math.max(simulation.baseline_pm25, 1)) * 100
+                )}
+                % is Regional Drift — tune Regional slider for larger impact
+              </span>
+            )}
         </div>
       )}
 

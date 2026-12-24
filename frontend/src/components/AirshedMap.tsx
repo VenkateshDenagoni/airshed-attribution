@@ -507,6 +507,12 @@ export function AirshedMap({
     const map = L.map(containerRef.current, {
       center: [21.8, 79.0],
       zoom: 5,
+      minZoom: 4,
+      maxBounds: [
+        [-2.0, 56.0],
+        [43.0, 108.0],
+      ],
+      maxBoundsViscosity: 0.75,
       zoomControl: true,
       preferCanvas: true,
     });
@@ -932,8 +938,8 @@ export function AirshedMap({
       <div className="card-header">
         <h2>
           {attribution?.resolution_tier === "airshed_0.01deg" && mapZoom >= 9
-            ? `${attribution.city} 0.01° Airshed & Curved Plume`
-            : "All-India Air Quality & Wind Plume"}
+            ? `${attribution.city} 0.01° Airshed`
+            : "All-India Air Quality"}
         </h2>
         <div className="layer-toggles">
           <button
@@ -1021,6 +1027,8 @@ export function AirshedMap({
             setIsPlaying(false);
             onChangeHoursAgo(-parseInt(e.target.value, 10));
           }}
+          onPointerUp={(e) => e.currentTarget.blur()}
+          onMouseUp={(e) => e.currentTarget.blur()}
         />
         <span className="badge">{hoursAgo === 0 ? "Now (LIVE)" : `-${hoursAgo}h ago`}</span>
       </div>

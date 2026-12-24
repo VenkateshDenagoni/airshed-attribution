@@ -129,6 +129,8 @@ def test_live_cache_path_and_multicity_switching(tmp_path: Path, monkeypatch) ->
             engine._ttl_cache.set("openmeteo_aq:17.45:78.45:1", aq_hyd)
             engine._ttl_cache.set("openmeteo_past_winds:28.61:77.21:1", past_winds_hyd)
             engine._ttl_cache.set("openmeteo_aq:28.61:77.21:1", aq_hyd)
+            engine._ttl_cache.set("openmeteo_past_winds:22.57:88.36:1", past_winds_hyd)
+            engine._ttl_cache.set("openmeteo_aq:22.57:88.36:1", aq_hyd)
             engine._ttl_cache.set(
                 "india_env_grid:6x6",
                 {
@@ -189,6 +191,33 @@ def test_live_cache_path_and_multicity_switching(tmp_path: Path, monkeypatch) ->
             )
             assert delhi_sim.status_code == 200
             assert abs(delhi_sim.json()["baseline_pm25"] - delhi_body["total_pm25_ug"]) < 0.25
+
+            # Kolkata should snap cleanly to "Kolkata" rather than an off-axis nearby station name
+            kol_resp = client.get(
+                "/api/attribute",
+                params={"lat": 22.5726, "lon": 88.3639, "mode": "live"},
+            )
+            assert kol_resp.status_code == 200
+            kol_body = kol_resp.json()
+            assert kol_body["city"] == "Kolkata"
+            assert kol_body["mass_residual_pct"] < 5.0
+            assert abs(sum(kol_body["sector_shares_ug"].values()) - kol_body["total_pm25_ug"]) < 0.25
+
+            # Cold /api/simulate for Delhi (no prior attribution cache) stays in national mode
+            engine._cov_cache.clear()
+            cold_delhi_sim = client.post(
+                "/api/simulate",
+                json={
+                    "lat": 28.6139,
+                    "lon": 77.2090,
+                    "timestamp_utc": delhi_body["timestamp_utc"],
+                    "multipliers": {"transport": 0.4, "industry": 0.5},
+                },
+            )
+            assert cold_delhi_sim.status_code == 200
+            cold_sim = cold_delhi_sim.json()
+            assert abs(cold_sim["baseline_pm25"] - delhi_body["total_pm25_ug"]) < 0.25
+            assert cold_sim["simulated_pm25"] < cold_sim["baseline_pm25"]
         finally:
             engine._ttl_cache = orig_cache
 

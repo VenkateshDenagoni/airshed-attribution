@@ -31,6 +31,7 @@ from ml.ingestion.fetch_live import (
     fetch_openmeteo_air_quality,
     fetch_openmeteo_past_winds,
     fetch_openmeteo_spatial_grid,
+    filter_df_inside_india,
 )
 from ml.ingestion.load_priors import (
     SECTORS,
@@ -226,7 +227,17 @@ def _extract_upwind_culprits(
             )
 
     candidates.sort(key=lambda item: item[0], reverse=True)
-    return [c[1] for c in candidates[:limit]]
+    deduped: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+    for _, item in candidates:
+        key = f"{item['kind']}:{item['name'].lower()}"
+        if key in seen_names:
+            continue
+        seen_names.add(key)
+        deduped.append(item)
+        if len(deduped) >= limit:
+            break
+    return deduped
 
 
 def _parse_local_cpcb_snapshot(snap_path: Path = CPCB_SNAPSHOT_PATH) -> list[dict[str, Any]]:
@@ -478,6 +489,33 @@ def build_sankey_graph(
         val = max(0.0, float(group_ug.get(grp, 0.0)))
         if val < 0.25:
             continue
+        # Bundle tiny sub-1.2% tail local sources into "Other Local" when major sources exist so labels never overlap
+        tail_thresh = min(0.85, max(0.35, total_pm * 0.012))
+        if grp != "regional" and total_pm > 20.0 and val < tail_thresh:
+            other_band = error_bands[grp]
+            f_fprm, f_pec, f_poa = species_fracs.get(grp, _NATIONAL_GROUP_FRACS[grp])
+            for target, frac in (
+                ("Primary Fine PM", f_fprm),
+                ("Black Carbon (EC)", f_pec),
+                ("Organic PM (POA)", f_poa),
+            ):
+                flow = val * frac
+                if flow >= 0.02:
+                    pollutant_totals[target] += flow
+                    links.append(
+                        {
+                            "source": "Other Local",
+                            "target": target,
+                            "value": round(flow, 3),
+                            "source_key": grp,
+                            "plus_minus_pct": other_band["plus_minus_pct"],
+                            "ci_low_ug": round(other_band["ci_low_ug"] * frac, 3),
+                            "ci_high_ug": round(other_band["ci_high_ug"] * frac, 3),
+                            "drivers": shap_drivers.get(grp, []),
+                        }
+                    )
+            continue
+
         band = error_bands[grp]
         src_label = GROUP_DISPLAY_NAMES[grp]
         drivers = shap_drivers.get(grp, [])
@@ -533,6 +571,20 @@ def build_sankey_graph(
                 "plus_minus_pct": band["plus_minus_pct"],
                 "ci_low_ug": band["ci_low_ug"],
                 "ci_high_ug": band["ci_high_ug"],
+            }
+        )
+
+    other_links = [lk for lk in links if lk["source"] == "Other Local"]
+    if other_links:
+        other_tot = sum(float(lk["value"]) for lk in other_links)
+        nodes.append(
+            {
+                "name": "Other Local",
+                "category": "source",
+                "value": round(other_tot, 2),
+                "plus_minus_pct": 80.0,
+                "ci_low_ug": round(other_tot * 0.2, 2),
+                "ci_high_ug": round(other_tot * 1.8, 2),
             }
         )
 
@@ -609,16 +661,14 @@ class AirshedEngine:
 
         cached_fires = self._ttl_cache.get("firms_recent:all_india")
         if cached_fires:
-            self._india_firms_df = pd.DataFrame(cached_fires)
+            self._india_firms_df = filter_df_inside_india(pd.DataFrame(cached_fires)).reset_index(drop=True)
         elif self._india_firms_df is None:
             firms_dir = ROOT_DIR / "data" / "raw" / "firms_sat"
             if firms_dir.exists():
                 f_df = load_firms_fires(firms_dir=firms_dir, clip_to_city_ring=False)
-                if not f_df.empty:
-                    in_in = f_df["longitude"].between(68.0, 97.5) & f_df["latitude"].between(6.5, 37.5)
-                    self._india_firms_df = f_df[in_in].reset_index(drop=True)
-                else:
-                    self._india_firms_df = pd.DataFrame()
+                self._india_firms_df = (
+                    filter_df_inside_india(f_df).reset_index(drop=True) if not f_df.empty else pd.DataFrame()
+                )
             else:
                 self._india_firms_df = pd.DataFrame()
 
@@ -1015,12 +1065,8 @@ class AirshedEngine:
         )
         dist_s = np.hypot(dx_s, dy_s)
         order_s = np.argsort(dist_s)
-        near_mask = dist_s <= 220.0
-        pick_idx = np.where(near_mask)[0]
-        if len(pick_idx) < 4:
-            pick_idx = order_s[: min(6, len(all_india))]
-        elif len(pick_idx) > 28:
-            pick_idx = order_s[:28]
+        near_sorted = order_s[dist_s[order_s] <= 220.0]
+        pick_idx = order_s[: min(6, len(all_india))] if len(near_sorted) < 4 else near_sorted[:28]
 
         raw_sub = [all_india[int(i)] for i in pick_idx]
         cleaned_sub, repaired_ids = self._detect_and_repair_stations(raw_sub)
@@ -1029,6 +1075,10 @@ class AirshedEngine:
         nearest_city = str(closest_station.get("city") or closest_station.get("state") or "India").strip()
         nearest_dist = float(dist_s[pick_idx[0]]) if len(pick_idx) > 0 else 0.0
         location_label = nearest_city if nearest_dist <= 35.0 else f"India ({nearest_city} {nearest_dist:.0f}km)"
+        for cfg in CITY_REGISTRY.values():
+            if math.hypot(lat - cfg.center_lat, lon - cfg.center_lon) <= 0.35:
+                location_label = cfg.city_name
+                break
 
         # Build CAMS-informed synthetic urban grid + auto-calibrate to local station excess
         pm_obs_list = [float(r["pm2_5_repaired"]) * diurnal_scale for r in cleaned_sub]
@@ -1408,71 +1458,103 @@ class AirshedEngine:
                 else pd.Timestamp.now(UTC).floor("h")
             )
         else:
-            ctx = self.get_city_context(city)
-            target_ts = ctx.resolve_timestamp(timestamp_utc)
-            ts_idx = ctx.available_timestamps.index(target_ts)
-            start_idx = max(0, ts_idx - 22)
-            win_ts = ctx.available_timestamps[start_idx : ts_idx + 1 : 2]
-            if target_ts not in win_ts:
-                win_ts = [*win_ts[:-1], target_ts] if win_ts else [target_ts]
-            win_df = ctx.recent_panel[ctx.recent_panel["timestamp_utc"].isin(win_ts)]
-            meteo_row = win_df[win_df["timestamp_utc"] == target_ts].iloc[0]
-            res = ctx.assimilator.attribute_point(
-                lat=lat,
-                lon=lon,
-                window_station_records=win_df,
-                query_u_ms=float(meteo_row["u_wind"]),
-                query_v_ms=float(meteo_row["v_wind"]),
-                query_pblh_m=float(meteo_row["pblh_filled"]),
-                query_timestamp_utc=target_ts,
-                query_c_regional_prior=float(meteo_row["c_regional_pred"]),
-            )
-            cov_alpha = res.cov_alpha
-            c_reg_prior = float(meteo_row["c_regional_pred"])
-            baseline_ug = {g: 0.0 for g in POLICY_GROUPS}
-            for sec, val in zip(SECTORS, res.sector_ug_m3):
-                baseline_ug[UE_SECTOR_TO_GROUP[sec]] += float(val)
-            baseline_ug["regional"] = float(res.regional_ug_m3)
-            d_query_12 = ctx.dispersion.transfer_matrix(
-                [lat],
-                [lon],
-                u_ms=float(meteo_row["u_wind"]),
-                v_ms=float(meteo_row["v_wind"]),
-                pblh_m=float(meteo_row["pblh_filled"]),
-                timestamp_utc=target_ts,
-            )[0]
-            meteo_dict = {
-                "u_wind": float(meteo_row["u_wind"]),
-                "v_wind": float(meteo_row["v_wind"]),
-                "wind_speed_10m": float(meteo_row["wind_speed_10m"]),
-                "pblh_filled": float(meteo_row["pblh_filled"]),
-                "temperature_2m": float(meteo_row["temperature_2m"]),
-                "relative_humidity_2m": float(meteo_row["relative_humidity_2m"]),
-                "precipitation": float(meteo_row["precipitation"]),
-                "c_regional_pred": c_reg_prior,
-            }
-            feat_row = ctx.build_surrogate_feature_row(lat, lon, meteo_dict, target_ts)
-            shap_drivers = (
-                ctx.shap_explainer.explain_point(feat_row, top_k=3)[0]
-                if ctx.shap_explainer is not None
-                else {}
-            )
-            species_fracs = ctx.group_species_fracs
-            city_label = ctx.cfg.city_name
-            self._put_cov_cache(
-                ctx.cfg.ue_slug,
-                lat,
-                lon,
-                target_ts.isoformat(),
-                cov_alpha,
-                d_query_12,
-                c_reg_prior,
-                meteo_dict,
-                baseline_ug,
-                shap_drivers,
-                species_fracs,
-                city_label,
-            )
+            if scope_slug is None and city is None:
+                all_in = self._ttl_cache.get("cpcb_live:all_india") or _parse_local_cpcb_snapshot()
+                days_req = 1
+                hours_ago_req = 0
+                if timestamp_utc:
+                    ts_req_dt = pd.to_datetime(timestamp_utc, utc=True).floor("h")
+                    hours_ago_req = max(
+                        0,
+                        min(72, round((pd.Timestamp.now(UTC).floor("h") - ts_req_dt).total_seconds() / 3600.0)),
+                    )
+                    days_req = 3 if hours_ago_req > 18 else 1
+                pw = self._ttl_cache.get(f"openmeteo_past_winds:{lat:.2f}:{lon:.2f}:{days_req}") or []
+                aq = self._ttl_cache.get(f"openmeteo_aq:{lat:.2f}:{lon:.2f}:{days_req}") or []
+                self._attribute_national(lat, lon, all_in, pw, aq, hours_ago_req, "live", t0)
+                cached = self._get_cov_cache(lat, lon, "__latest__", scope_slug="national")
+                assert cached is not None
+                (
+                    cov_alpha,
+                    d_query_12,
+                    c_reg_prior,
+                    _meteo,
+                    baseline_ug,
+                    shap_drivers,
+                    species_fracs,
+                    city_label,
+                ) = cached
+                target_ts = (
+                    pd.to_datetime(timestamp_utc, utc=True)
+                    if timestamp_utc
+                    else pd.Timestamp.now(UTC).floor("h")
+                )
+            else:
+                ctx = self.get_city_context(city)
+                target_ts = ctx.resolve_timestamp(timestamp_utc)
+                ts_idx = ctx.available_timestamps.index(target_ts)
+                start_idx = max(0, ts_idx - 22)
+                win_ts = ctx.available_timestamps[start_idx : ts_idx + 1 : 2]
+                if target_ts not in win_ts:
+                    win_ts = [*win_ts[:-1], target_ts] if win_ts else [target_ts]
+                win_df = ctx.recent_panel[ctx.recent_panel["timestamp_utc"].isin(win_ts)]
+                meteo_row = win_df[win_df["timestamp_utc"] == target_ts].iloc[0]
+                res = ctx.assimilator.attribute_point(
+                    lat=lat,
+                    lon=lon,
+                    window_station_records=win_df,
+                    query_u_ms=float(meteo_row["u_wind"]),
+                    query_v_ms=float(meteo_row["v_wind"]),
+                    query_pblh_m=float(meteo_row["pblh_filled"]),
+                    query_timestamp_utc=target_ts,
+                    query_c_regional_prior=float(meteo_row["c_regional_pred"]),
+                )
+                cov_alpha = res.cov_alpha
+                c_reg_prior = float(meteo_row["c_regional_pred"])
+                baseline_ug = {g: 0.0 for g in POLICY_GROUPS}
+                for sec, val in zip(SECTORS, res.sector_ug_m3):
+                    baseline_ug[UE_SECTOR_TO_GROUP[sec]] += float(val)
+                baseline_ug["regional"] = float(res.regional_ug_m3)
+                d_query_12 = ctx.dispersion.transfer_matrix(
+                    [lat],
+                    [lon],
+                    u_ms=float(meteo_row["u_wind"]),
+                    v_ms=float(meteo_row["v_wind"]),
+                    pblh_m=float(meteo_row["pblh_filled"]),
+                    timestamp_utc=target_ts,
+                )[0]
+                meteo_dict = {
+                    "u_wind": float(meteo_row["u_wind"]),
+                    "v_wind": float(meteo_row["v_wind"]),
+                    "wind_speed_10m": float(meteo_row["wind_speed_10m"]),
+                    "pblh_filled": float(meteo_row["pblh_filled"]),
+                    "temperature_2m": float(meteo_row["temperature_2m"]),
+                    "relative_humidity_2m": float(meteo_row["relative_humidity_2m"]),
+                    "precipitation": float(meteo_row["precipitation"]),
+                    "c_regional_pred": c_reg_prior,
+                }
+                feat_row = ctx.build_surrogate_feature_row(lat, lon, meteo_dict, target_ts)
+                shap_drivers = (
+                    ctx.shap_explainer.explain_point(feat_row, top_k=3)[0]
+                    if ctx.shap_explainer is not None
+                    else {}
+                )
+                species_fracs = ctx.group_species_fracs
+                city_label = ctx.cfg.city_name
+                self._put_cov_cache(
+                    ctx.cfg.ue_slug,
+                    lat,
+                    lon,
+                    target_ts.isoformat(),
+                    cov_alpha,
+                    d_query_12,
+                    c_reg_prior,
+                    meteo_dict,
+                    baseline_ug,
+                    shap_drivers,
+                    species_fracs,
+                    city_label,
+                )
 
         scenario = simulate_policy_scenario(baseline_ug, multipliers)
 

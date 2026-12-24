@@ -100,6 +100,7 @@ export function App() {
   useEffect(() => {
     let active = true;
     setIsLoadingAttr(true);
+    setSimulation(null);
     fetchAttribution(coords.lat, coords.lon, {
       city: "auto",
       mode: dataMode,
@@ -149,7 +150,7 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [attribution, coords.lat, coords.lon, multipliers]);
+  }, [attribution?.lat, attribution?.lon, attribution?.total_pm25_ug, attribution?.timestamp_utc, coords.lat, coords.lon, multipliers]);
 
   const searchMatches = useMemo(() => {
     if (!indiaOverview) return [];

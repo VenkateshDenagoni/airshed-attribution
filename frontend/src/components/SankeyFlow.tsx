@@ -23,6 +23,7 @@ const NODE_COLORS: Record<string, string> = {
   "DG Sets": "#a855f7",
   Residential: "#14b8a6",
   "Brick Kilns": "#f97316",
+  "Other Local": "#64748b",
   "Primary Fine PM": "#38bdf8",
   "Black Carbon (EC)": "#94a3b8",
   "Organic PM (POA)": "#22c55e",

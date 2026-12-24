@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import io
 import json
 import os
@@ -13,10 +14,43 @@ from typing import Any
 import httpx
 import numpy as np
 import pandas as pd
+import shapely
+from shapely.geometry import shape
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from ml.config import ROOT_DIR, get_airshed_config
 from ml.ingestion.spatial_index import bbox_mask
+
+INDIA_BOUNDARY_PATH = ROOT_DIR / "frontend" / "src" / "data" / "indiaBoundary.json"
+
+
+@functools.lru_cache(maxsize=1)
+def _load_india_polygon():
+    if not INDIA_BOUNDARY_PATH.exists():
+        return None
+    raw = json.loads(INDIA_BOUNDARY_PATH.read_text(encoding="utf-8"))
+    # Tiny 0.01 deg buffer preserves border/coastal detections while excluding neighboring countries
+    return shape(raw["geometry"]).buffer(0.01)
+
+
+def filter_df_inside_india(
+    df: pd.DataFrame,
+    lon_col: str = "longitude",
+    lat_col: str = "latitude",
+) -> pd.DataFrame:
+    """Filter point rows strictly inside India's composite boundary polygon."""
+    if df.empty or lon_col not in df.columns or lat_col not in df.columns:
+        return df
+    lons = pd.to_numeric(df[lon_col], errors="coerce").to_numpy(dtype=np.float64)
+    lats = pd.to_numeric(df[lat_col], errors="coerce").to_numpy(dtype=np.float64)
+    bbox_ok = np.isfinite(lons) & np.isfinite(lats) & (lons >= 68.0) & (lons <= 97.5) & (lats >= 6.5) & (lats <= 37.5)
+    geom = _load_india_polygon()
+    if geom is None:
+        return df[bbox_ok].copy()
+    mask = bbox_ok.copy()
+    if np.any(bbox_ok):
+        mask[bbox_ok] = shapely.contains_xy(geom, lons[bbox_ok], lats[bbox_ok])
+    return df[mask].copy()
 
 DEFAULT_CACHE_PATH = ROOT_DIR / "data" / "cache.sqlite"
 
@@ -616,8 +650,8 @@ async def fetch_firms_recent(
         if clip_to_city_ring:
             df = df[bbox_mask(cfg.upwind_bbox, df)].copy()
         else:
-            # Restrict South Asia feed cleanly to India bounding box
-            df = df[df["longitude"].between(68.0, 97.5) & df["latitude"].between(6.5, 37.5)].copy()
+            # Restrict South Asia feed strictly inside India's polygon boundary
+            df = filter_df_inside_india(df)
     records = df.to_dict(orient="records")
     ttl_cache.set(cache_key, records)
     return records

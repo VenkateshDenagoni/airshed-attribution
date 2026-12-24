@@ -7,7 +7,11 @@ from pathlib import Path
 import numpy as np
 
 from ml.config import get_airshed_config
-from ml.ingestion.fetch_live import SQLiteTTLCache, _parse_cpcb_timestamp_utc
+from ml.ingestion.fetch_live import (
+    SQLiteTTLCache,
+    _parse_cpcb_timestamp_utc,
+    filter_df_inside_india,
+)
 from ml.ingestion.load_priors import SECTORS, load_urbanemissions_grid
 from ml.ingestion.spatial_index import CITY_BBOX, AirshedSpatialIndex, latlon_to_local_km
 
@@ -66,6 +70,19 @@ def test_urbanemissions_grid_schema_and_mass_conservation() -> None:
     snapped = idx.nearest_cell(17.45595, 78.43322)
     assert snapped["distance_km"] < 1.0
     assert isinstance(snapped["grid_id"], str)
+
+    import pandas as pd
+
+    test_pts = pd.DataFrame(
+        [
+            {"name": "Delhi", "latitude": 28.61, "longitude": 77.21},
+            {"name": "Mumbai", "latitude": 19.07, "longitude": 72.88},
+            {"name": "Myanmar", "latitude": 20.50, "longitude": 96.20},
+            {"name": "Pakistan", "latitude": 31.50, "longitude": 74.30},
+        ]
+    )
+    filtered = filter_df_inside_india(test_pts)
+    assert set(filtered["name"]) == {"Delhi", "Mumbai"}
 
     if cfg.raw_ue_dir(2030).exists():
         df_2026 = load_urbanemissions_grid(year=2026, city="Hyderabad")
