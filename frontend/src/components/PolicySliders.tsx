@@ -1,0 +1,136 @@
+import type { SimulateResponse } from "../api/client";
+
+const SLIDER_DEFS: Array<{ key: string; label: string }> = [
+  { key: "transport", label: "Transport (EV / Odd-Even)" },
+  { key: "dust", label: "Road Dust & Construction" },
+  { key: "waste", label: "Open Waste & Biomass Burning" },
+  { key: "industry", label: "Industrial Stacks & MSMEs" },
+  { key: "dgset", label: "Diesel Generator Sets" },
+  { key: "residential", label: "Residential Cooking / Heating" },
+  { key: "bricks", label: "Brick Kilns" },
+  { key: "regional", label: "Regional Background Drift" },
+];
+
+interface PolicySlidersProps {
+  multipliers: Record<string, number>;
+  simulation: SimulateResponse | null;
+  onChangeMultiplier: (key: string, value: number) => void;
+  onApplyPreset: (preset: Record<string, number>) => void;
+}
+
+export function PolicySliders({
+  multipliers,
+  simulation,
+  onChangeMultiplier,
+  onApplyPreset,
+}: PolicySlidersProps) {
+  return (
+    <div className="card">
+      <div className="card-header">
+        <h2>Stage 4 Policy What-If Simulator</h2>
+        <span className="badge">
+          {simulation ? `${simulation.inference_ms.toFixed(1)} ms` : "Ready"}
+        </span>
+      </div>
+
+      <div className="preset-row">
+        <button
+          type="button"
+          className="btn"
+          onClick={() =>
+            onApplyPreset({
+              transport: 0.65,
+              dust: 0.55,
+              waste: 0.25,
+              industry: 0.75,
+              dgset: 0.4,
+              residential: 0.8,
+              bricks: 0.5,
+              regional: 1.0,
+            })
+          }
+        >
+          Clean Air Action Plan
+        </button>
+        <button
+          type="button"
+          className="btn"
+          onClick={() =>
+            onApplyPreset({
+              transport: 0.5,
+              dust: 0.5,
+              waste: 1.0,
+              industry: 1.0,
+              dgset: 0.7,
+              residential: 1.0,
+              bricks: 1.0,
+              regional: 1.0,
+            })
+          }
+        >
+          Traffic + Dust Blitz
+        </button>
+        <button
+          type="button"
+          className="btn"
+          onClick={() =>
+            onApplyPreset({
+              transport: 1.0,
+              dust: 1.0,
+              waste: 1.0,
+              industry: 1.0,
+              dgset: 1.0,
+              residential: 1.0,
+              bricks: 1.0,
+              regional: 1.0,
+            })
+          }
+        >
+          Reset Baseline
+        </button>
+      </div>
+
+      {simulation && (
+        <div className="delta-banner">
+          <span>
+            Baseline: <strong>{simulation.baseline_pm25.toFixed(1)} µg/m³</strong> (AQI{" "}
+            {simulation.baseline_aqi} · {simulation.baseline_category})
+          </span>
+          <span>→</span>
+          <span>
+            Simulated: <strong>{simulation.simulated_pm25.toFixed(1)} µg/m³</strong> (AQI{" "}
+            {simulation.simulated_aqi} · {simulation.simulated_category})
+          </span>
+          <span className={simulation.delta_pm25 <= 0 ? "delta-good" : "delta-bad"}>
+            {simulation.delta_pm25 >= 0 ? "+" : ""}
+            {simulation.delta_pm25.toFixed(1)} µg/m³ ({simulation.delta_pct >= 0 ? "+" : ""}
+            {simulation.delta_pct.toFixed(1)}%, AQI {simulation.delta_aqi >= 0 ? "+" : ""}
+            {simulation.delta_aqi})
+          </span>
+        </div>
+      )}
+
+      <div className="sliders-grid">
+        {SLIDER_DEFS.map(({ key, label }) => {
+          const val = multipliers[key] ?? 1.0;
+          return (
+            <label key={key} className="slider-item">
+              <div className="slider-top">
+                <span>{label}</span>
+                <strong>{Math.round(val * 100)}%</strong>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={1.5}
+                step={0.05}
+                value={val}
+                onChange={(e) => onChangeMultiplier(key, parseFloat(e.target.value))}
+              />
+            </label>
+          );
+        })}
+      </div>
+    </div>
+  );
+}

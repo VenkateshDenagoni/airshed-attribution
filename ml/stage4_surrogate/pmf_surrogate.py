@@ -190,12 +190,29 @@ class PerSectorSurrogate:
 
     def save(self, path: Path) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
-        joblib.dump(self, path)
+        # Save plain dict rather than custom __main__-bound class instance
+        joblib.dump(
+            {
+                "models": self.models,
+                "feature_cols": self.feature_cols,
+                "group_scales": self.group_scales,
+                "camx_shares": self.camx_shares,
+            },
+            path,
+        )
         return path
 
     @classmethod
     def load(cls, path: Path) -> PerSectorSurrogate:
-        return joblib.load(path)
+        obj = joblib.load(path)
+        if isinstance(obj, cls):
+            return obj
+        return cls(
+            models=obj["models"],
+            feature_cols=obj["feature_cols"],
+            group_scales=obj["group_scales"],
+            camx_shares=obj["camx_shares"],
+        )
 
 
 def _fit_surrogate_models(df_train: pd.DataFrame, feature_cols: list[str]) -> dict[str, lgb.LGBMRegressor]:
