@@ -24,7 +24,7 @@ const NODE_COLORS: Record<string, string> = {
   Residential: "#14b8a6",
   "Brick Kilns": "#f97316",
   "Primary Fine PM": "#38bdf8",
-  "Black Carbon (EC)": "#64748b",
+  "Black Carbon (EC)": "#94a3b8",
   "Organic PM (POA)": "#22c55e",
   "Secondary Aerosols": "#818cf8",
 };
@@ -54,7 +54,8 @@ export function SankeyFlow({ nodes, links, titleSuffix, onSelectLink }: SankeyFl
     const coloredNodes = nodes.map((n) => ({
       name: n.name,
       itemStyle: {
-        color: NODE_COLORS[n.name] ?? (n.category === "aqi" ? "#22c55e" : "#38bdf8"),
+        color: NODE_COLORS[n.name] ?? (n.category === "aqi" ? "#10b981" : "#38bdf8"),
+        borderRadius: 3,
       },
     }));
 
@@ -64,8 +65,9 @@ export function SankeyFlow({ nodes, links, titleSuffix, onSelectLink }: SankeyFl
         trigger: "item",
         triggerOn: "mousemove",
         confine: true,
-        backgroundColor: "#0f172a",
-        borderColor: "#334155",
+        backgroundColor: "rgba(11, 17, 32, 0.96)",
+        borderColor: "rgba(56, 189, 248, 0.35)",
+        borderWidth: 1,
         textStyle: { color: "#e2e8f0", fontSize: 12 },
         formatter: (params: unknown) => {
           const p = params as { dataType?: string; data?: SankeyLink & { name?: string } };
@@ -95,11 +97,11 @@ export function SankeyFlow({ nodes, links, titleSuffix, onSelectLink }: SankeyFl
         {
           type: "sankey",
           left: 8,
-          right: 168,
-          top: 10,
-          bottom: 10,
-          nodeWidth: 14,
-          nodeGap: 14,
+          right: 172,
+          top: 8,
+          bottom: 8,
+          nodeWidth: 12,
+          nodeGap: 12,
           nodeAlign: "justify",
           layoutIterations: 64,
           emphasis: { focus: "adjacency" },
@@ -108,7 +110,8 @@ export function SankeyFlow({ nodes, links, titleSuffix, onSelectLink }: SankeyFl
           label: {
             color: "#f1f5f9",
             fontSize: 11,
-            textBorderColor: "#0b1120",
+            fontWeight: 500,
+            textBorderColor: "#090d16",
             textBorderWidth: 2.5,
             overflow: "truncate",
             formatter: (param: { name: string }) => {
@@ -118,7 +121,7 @@ export function SankeyFlow({ nodes, links, titleSuffix, onSelectLink }: SankeyFl
               return `${param.name} (${nd.value.toFixed(1)}${band})`;
             },
           },
-          lineStyle: { color: "gradient", curveness: 0.45, opacity: 0.5 },
+          lineStyle: { color: "gradient", curveness: 0.46, opacity: 0.45 },
         },
       ],
     });

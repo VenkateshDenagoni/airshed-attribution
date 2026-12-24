@@ -217,6 +217,36 @@ class VectorizedDispersionModel:
         return conc_raw
 
 
+def _plume_ring(
+    lat: float,
+    lon: float,
+    ux: float,
+    uy: float,
+    fetch_km: float,
+    max_half_width_km: float,
+    scale: float,
+    n_points: int,
+) -> list[list[float]]:
+    km_per_deg_lat = METERS_PER_DEG_LAT / 1000.0
+    km_per_deg_lon = max(km_per_deg_lat * math.cos(math.radians(lat)), 1e-6)
+    px, py = -uy, ux
+
+    ring: list[list[float]] = []
+    thetas = np.linspace(0.0, 2.0 * math.pi, n_points, endpoint=True)
+    for idx, theta in enumerate(thetas):
+        if idx == len(thetas) - 1 and ring:
+            ring.append(ring[0])
+            break
+        t_prog = 0.5 * (1.0 - math.cos(float(theta)))
+        along_km = scale * (fetch_km * t_prog - 0.55 * math.cos(float(theta)))
+        width_env = math.sin(float(theta)) * (0.38 + 0.62 * (t_prog**0.55))
+        cross_km = scale * max_half_width_km * width_env
+        dx_km = along_km * ux + cross_km * px
+        dy_km = along_km * uy + cross_km * py
+        ring.append([round(lon + dx_km / km_per_deg_lon, 6), round(lat + dy_km / km_per_deg_lat, 6)])
+    return ring
+
+
 def build_upwind_plume_geojson(
     lat: float,
     lon: float,
@@ -224,29 +254,30 @@ def build_upwind_plume_geojson(
     v_ms: float,
     pblh_m: float = 500.0,
     half_angle_deg: float = 24.0,
-    n_arc_points: int = 15,
+    n_arc_points: int = 44,
 ) -> dict[str, Any]:
-    """Construct an EPSG:4326 upwind wedge polygon GeoJSON around (lat, lon)."""
+    """Construct a smooth Gaussian-teardrop upwind footprint GeoJSON around (lat, lon)."""
     wind_spd = float(math.hypot(u_ms, v_ms))
-    # Upwind fetch distance scales with wind speed (~3h transport, bounded 8..45 km)
-    fetch_km = float(np.clip(max(wind_spd * 3.6 * 3.0, 8.0), 8.0, 45.0))
-    # Upwind azimuth vector points OPPOSITE to (u_ms, v_ms)
+    fetch_km = float(np.clip(max(wind_spd * 3.6 * 3.0, 9.0), 9.0, 42.0))
     if wind_spd > 0.15:
         base_angle = math.atan2(-v_ms, -u_ms)
     else:
         base_angle = math.pi / 2.0
 
-    km_per_deg_lat = METERS_PER_DEG_LAT / 1000.0
-    km_per_deg_lon = km_per_deg_lat * math.cos(math.radians(lat))
+    ux = math.cos(base_angle)
+    uy = math.sin(base_angle)
+    pbl_factor = float(np.clip(0.85 + (float(pblh_m) - 300.0) / 1800.0, 0.78, 1.25))
+    max_half_w = max(1.6, fetch_km * math.tan(math.radians(half_angle_deg)) * 0.78 * pbl_factor)
+    n_pts = max(24, int(n_arc_points))
 
-    half_rad = math.radians(half_angle_deg)
-    angles = np.linspace(base_angle - half_rad, base_angle + half_rad, n_arc_points)
-    ring: list[list[float]] = [[round(lon, 6), round(lat, 6)]]
-    for ang in angles:
-        d_lon = (fetch_km * math.cos(float(ang))) / max(km_per_deg_lon, 1e-6)
-        d_lat = (fetch_km * math.sin(float(ang))) / km_per_deg_lat
-        ring.append([round(lon + d_lon, 6), round(lat + d_lat, 6)])
-    ring.append([round(lon, 6), round(lat, 6)])
+    outer_ring = _plume_ring(lat, lon, ux, uy, fetch_km, max_half_w, 1.0, n_pts)
+    mid_ring = _plume_ring(lat, lon, ux, uy, fetch_km, max_half_w, 0.68, n_pts)
+    core_ring = _plume_ring(lat, lon, ux, uy, fetch_km, max_half_w, 0.38, n_pts)
+
+    km_per_deg_lat = METERS_PER_DEG_LAT / 1000.0
+    km_per_deg_lon = max(km_per_deg_lat * math.cos(math.radians(lat)), 1e-6)
+    tail_lon = round(lon + (fetch_km * 0.92 * ux) / km_per_deg_lon, 6)
+    tail_lat = round(lat + (fetch_km * 0.92 * uy) / km_per_deg_lat, 6)
 
     return {
         "type": "Feature",
@@ -255,9 +286,14 @@ def build_upwind_plume_geojson(
             "wind_speed_ms": round(wind_spd, 2),
             "pblh_m": round(float(pblh_m), 1),
             "half_angle_deg": half_angle_deg,
+            "shells": {
+                "mid": mid_ring,
+                "core": core_ring,
+            },
+            "centerline": [[tail_lat, tail_lon], [round(lat, 6), round(lon, 6)]],
         },
         "geometry": {
             "type": "Polygon",
-            "coordinates": [ring],
+            "coordinates": [outer_ring],
         },
     }

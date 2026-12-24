@@ -2,13 +2,13 @@ import type { SimulateResponse } from "../api/client";
 
 const SLIDER_DEFS: Array<{ key: string; label: string }> = [
   { key: "transport", label: "Transport (EV / Odd-Even)" },
-  { key: "dust", label: "Road Dust & Construction" },
-  { key: "waste", label: "Open Waste & Biomass Burning" },
-  { key: "industry", label: "Industrial Stacks & MSMEs" },
-  { key: "dgset", label: "Diesel Generator Sets" },
-  { key: "residential", label: "Residential Cooking / Heating" },
+  { key: "dust", label: "Dust & Construction" },
+  { key: "waste", label: "Open Waste Burning" },
+  { key: "industry", label: "Industrial Stacks" },
+  { key: "dgset", label: "DG Sets" },
+  { key: "residential", label: "Residential Cooking" },
   { key: "bricks", label: "Brick Kilns" },
-  { key: "regional", label: "Regional Background Drift" },
+  { key: "regional", label: "Regional Drift" },
 ];
 
 interface PolicySlidersProps {
@@ -25,79 +25,78 @@ export function PolicySliders({
   onApplyPreset,
 }: PolicySlidersProps) {
   return (
-    <div className="card">
+    <div className="card policy-card">
       <div className="card-header">
         <h2>Stage 4 Policy What-If Simulator</h2>
-        <span className="badge">
-          {simulation ? `${simulation.inference_ms.toFixed(1)} ms` : "Ready"}
-        </span>
-      </div>
-
-      <div className="preset-row">
-        <button
-          type="button"
-          className="btn"
-          onClick={() =>
-            onApplyPreset({
-              transport: 0.65,
-              dust: 0.55,
-              waste: 0.25,
-              industry: 0.75,
-              dgset: 0.4,
-              residential: 0.8,
-              bricks: 0.5,
-              regional: 1.0,
-            })
-          }
-        >
-          Clean Air Action Plan
-        </button>
-        <button
-          type="button"
-          className="btn"
-          onClick={() =>
-            onApplyPreset({
-              transport: 0.5,
-              dust: 0.5,
-              waste: 1.0,
-              industry: 1.0,
-              dgset: 0.7,
-              residential: 1.0,
-              bricks: 1.0,
-              regional: 1.0,
-            })
-          }
-        >
-          Traffic + Dust Blitz
-        </button>
-        <button
-          type="button"
-          className="btn"
-          onClick={() =>
-            onApplyPreset({
-              transport: 1.0,
-              dust: 1.0,
-              waste: 1.0,
-              industry: 1.0,
-              dgset: 1.0,
-              residential: 1.0,
-              bricks: 1.0,
-              regional: 1.0,
-            })
-          }
-        >
-          Reset Baseline
-        </button>
+        <div className="preset-row">
+          <button
+            type="button"
+            className="btn-xs"
+            onClick={() =>
+              onApplyPreset({
+                transport: 0.65,
+                dust: 0.55,
+                waste: 0.25,
+                industry: 0.75,
+                dgset: 0.4,
+                residential: 0.8,
+                bricks: 0.5,
+                regional: 1.0,
+              })
+            }
+          >
+            Clean Air Plan
+          </button>
+          <button
+            type="button"
+            className="btn-xs"
+            onClick={() =>
+              onApplyPreset({
+                transport: 0.5,
+                dust: 0.5,
+                waste: 1.0,
+                industry: 1.0,
+                dgset: 0.7,
+                residential: 1.0,
+                bricks: 1.0,
+                regional: 1.0,
+              })
+            }
+          >
+            Traffic + Dust Blitz
+          </button>
+          <button
+            type="button"
+            className="btn-xs"
+            onClick={() =>
+              onApplyPreset({
+                transport: 1.0,
+                dust: 1.0,
+                waste: 1.0,
+                industry: 1.0,
+                dgset: 1.0,
+                residential: 1.0,
+                bricks: 1.0,
+                regional: 1.0,
+              })
+            }
+          >
+            Reset
+          </button>
+          <span className="badge">
+            {simulation ? `${simulation.inference_ms.toFixed(1)} ms` : "Ready"}
+          </span>
+        </div>
       </div>
 
       {simulation && (
         <div className="delta-banner">
           <span className="delta-pill">
-            Baseline: <strong>{simulation.baseline_pm25.toFixed(1)} µg/m³</strong> (AQI{" "}
-            {simulation.baseline_aqi} · {simulation.baseline_category})
+            Baseline <strong>{simulation.baseline_pm25.toFixed(1)}</strong> (AQI{" "}
+            {simulation.baseline_aqi})
           </span>
           <span className="delta-pill">
-            <span className="delta-arrow">→</span> Simulated:{" "}
+            <span className="delta-arrow">→</span> Simulated{" "}
             <strong>{simulation.simulated_pm25.toFixed(1)} µg/m³</strong> (AQI{" "}
             {simulation.simulated_aqi} · {simulation.simulated_category})
           </span>
@@ -113,11 +112,17 @@ export function PolicySliders({
       <div className="sliders-grid">
         {SLIDER_DEFS.map(({ key, label }) => {
           const val = multipliers[key] ?? 1.0;
+          const pctDiff = Math.round((val - 1.0) * 100);
+          const pctCls =
+            pctDiff < 0 ? "val-good" : pctDiff > 0 ? "val-bad" : "val-neutral";
           return (
             <label key={key} className="slider-item">
               <div className="slider-top">
                 <span>{label}</span>
-                <strong>{Math.round(val * 100)}%</strong>
+                <strong className={pctCls}>
+                  {Math.round(val * 100)}%
+                  {pctDiff !== 0 ? ` (${pctDiff > 0 ? `+${pctDiff}` : pctDiff}%)` : ""}
+                </strong>
               </div>
               <input
                 type="range"

@@ -317,7 +317,7 @@ class CityContext:
 
         for grp in POLICY_GROUPS:
             val = max(0.0, float(group_ug.get(grp, 0.0)))
-            if val < 0.08:
+            if val < 0.25:
                 continue
             band = error_bands[grp]
             src_label = GROUP_DISPLAY_NAMES[grp]
