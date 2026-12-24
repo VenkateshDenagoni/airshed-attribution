@@ -14,11 +14,8 @@ import httpx
 import pandas as pd
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
-from ml.ingestion.spatial_index import (
-    HYDERABAD_CENTER_LAT,
-    HYDERABAD_CENTER_LON,
-    UPWIND_BUFFER_BBOX,
-)
+from ml.config import get_airshed_config
+from ml.ingestion.spatial_index import bbox_mask
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_CACHE_PATH = ROOT_DIR / "data" / "cache.sqlite"
@@ -124,13 +121,15 @@ def _parse_cpcb_timestamp_utc(ts_str: str | None) -> str | None:
     return dt_utc.isoformat()
 
 
-async def fetch_live_cpcb_hyderabad(
+async def fetch_live_cpcb_stations(
+    city: str | None = None,
     cache: SQLiteTTLCache | None = None,
     force_refresh: bool = False,
 ) -> list[dict[str, Any]]:
-    """Fetch live readings for all Hyderabad CPCB/TSPCB stations (cached 45 min)."""
+    """Fetch live readings for all CPCB/TSPCB stations in the configured city (cached 45 min)."""
+    cfg = get_airshed_config(city)
     ttl_cache = cache or SQLiteTTLCache()
-    cache_key = "cpcb_live:hyderabad"
+    cache_key = f"cpcb_live:{cfg.ue_slug}"
     if not force_refresh:
         cached = ttl_cache.get(cache_key)
         if cached is not None:
@@ -142,10 +141,10 @@ async def fetch_live_cpcb_hyderabad(
 
     stations: list[dict[str, Any]] = []
     for state in raw.get("country", []):
-        for city in state.get("citiesInState", []):
-            if "hyderabad" not in city.get("cityId", "").lower():
+        for city_obj in state.get("citiesInState", []):
+            if cfg.cpcb_city_query not in city_obj.get("cityId", "").lower():
                 continue
-            for st in city.get("stationsInCity", []):
+            for st in city_obj.get("stationsInCity", []):
                 pols = {p["indexId"]: _parse_float(p.get("avg")) for p in st.get("pollutants", [])}
                 stations.append(
                     {
@@ -168,24 +167,36 @@ async def fetch_live_cpcb_hyderabad(
     return stations
 
 
+async def fetch_live_cpcb_hyderabad(
+    cache: SQLiteTTLCache | None = None,
+    force_refresh: bool = False,
+) -> list[dict[str, Any]]:
+    """Backwards-compatible wrapper for Hyderabad live station feeds."""
+    return await fetch_live_cpcb_stations(city="Hyderabad", cache=cache, force_refresh=force_refresh)
+
+
 async def fetch_openmeteo_hourly(
-    lat: float = HYDERABAD_CENTER_LAT,
-    lon: float = HYDERABAD_CENTER_LON,
+    lat: float | None = None,
+    lon: float | None = None,
     past_days: int = 3,
     cache: SQLiteTTLCache | None = None,
     force_refresh: bool = False,
+    city: str | None = None,
 ) -> dict[str, Any]:
     """Fetch recent hourly meteorology + PBLH in UTC and m/s from Open-Meteo."""
+    cfg = get_airshed_config(city)
+    target_lat = cfg.center_lat if lat is None else lat
+    target_lon = cfg.center_lon if lon is None else lon
     ttl_cache = cache or SQLiteTTLCache()
-    cache_key = f"openmeteo_forecast:{lat:.3f}:{lon:.3f}:{past_days}"
+    cache_key = f"openmeteo_forecast:{target_lat:.3f}:{target_lon:.3f}:{past_days}"
     if not force_refresh:
         cached = ttl_cache.get(cache_key)
         if cached is not None:
             return cached
 
     params = {
-        "latitude": lat,
-        "longitude": lon,
+        "latitude": target_lat,
+        "longitude": target_lon,
         "past_days": past_days,
         "forecast_days": 1,
         "hourly": (
@@ -203,12 +214,14 @@ async def fetch_openmeteo_hourly(
 
 
 async def fetch_firms_recent(
+    city: str | None = None,
     cache: SQLiteTTLCache | None = None,
     force_refresh: bool = False,
 ) -> list[dict[str, Any]]:
-    """Fetch active fires inside the Hyderabad upwind ring (FIRMS API if keyed, else public 7d CSV)."""
+    """Fetch active fires inside the configured upwind ring (FIRMS API if keyed, else 7d CSV)."""
+    cfg = get_airshed_config(city)
     ttl_cache = cache or SQLiteTTLCache()
-    cache_key = "firms_recent:hyderabad_ring"
+    cache_key = f"firms_recent:{cfg.ue_slug}_ring"
     if not force_refresh:
         cached = ttl_cache.get(cache_key)
         if cached is not None:
@@ -217,8 +230,8 @@ async def fetch_firms_recent(
     map_key = os.getenv("NASA_FIRMS_MAP_KEY", "").strip()
     if map_key:
         bbox_str = (
-            f"{UPWIND_BUFFER_BBOX.min_lon},{UPWIND_BUFFER_BBOX.min_lat},"
-            f"{UPWIND_BUFFER_BBOX.max_lon},{UPWIND_BUFFER_BBOX.max_lat}"
+            f"{cfg.upwind_bbox.min_lon},{cfg.upwind_bbox.min_lat},"
+            f"{cfg.upwind_bbox.max_lon},{cfg.upwind_bbox.max_lat}"
         )
         url = f"https://firms.modaps.eosdis.nasa.gov/api/area/csv/{map_key}/VIIRS_NOAA20_NRT/{bbox_str}/2"
     else:
@@ -229,30 +242,32 @@ async def fetch_firms_recent(
 
     df = pd.read_csv(io.StringIO(csv_text))
     if not df.empty and {"latitude", "longitude"}.issubset(df.columns):
-        df = df[UPWIND_BUFFER_BBOX.mask(df)].copy()
+        df = df[bbox_mask(cfg.upwind_bbox, df)].copy()
     records = df.to_dict(orient="records")
     ttl_cache.set(cache_key, records)
     return records
 
 
 async def fetch_openaq_v3_locations(
+    city: str | None = None,
     cache: SQLiteTTLCache | None = None,
     force_refresh: bool = False,
 ) -> list[dict[str, Any]]:
-    """Query OpenAQ v3 stations around Hyderabad when OPENAQ_API_KEY is configured."""
+    """Query OpenAQ v3 stations around the configured city when OPENAQ_API_KEY is set."""
     api_key = os.getenv("OPENAQ_API_KEY", "").strip()
     if not api_key:
         return []
 
+    cfg = get_airshed_config(city)
     ttl_cache = cache or SQLiteTTLCache()
-    cache_key = "openaq_v3:hyderabad_locations"
+    cache_key = f"openaq_v3:{cfg.ue_slug}_locations"
     if not force_refresh:
         cached = ttl_cache.get(cache_key)
         if cached is not None:
             return cached
 
     url = "https://api.openaq.org/v3/locations"
-    params = {"coordinates": f"{HYDERABAD_CENTER_LAT},{HYDERABAD_CENTER_LON}", "radius": 25000, "limit": 50}
+    params = {"coordinates": f"{cfg.center_lat},{cfg.center_lon}", "radius": 25000, "limit": 50}
     headers = {"X-API-Key": api_key, "User-Agent": "airshed-attribution/0.1"}
     async with httpx.AsyncClient() as client:
         text = await _get_text_with_retry(client, url, params=params, headers=headers)

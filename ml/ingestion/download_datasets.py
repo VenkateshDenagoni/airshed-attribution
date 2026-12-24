@@ -14,45 +14,39 @@ from pathlib import Path
 import duckdb
 import pandas as pd
 
+from ml.config import AirshedConfig, get_airshed_config
+
 logger = logging.getLogger(__name__)
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 RAW_DIR = ROOT_DIR / "data" / "raw"
 
-PINNED_DOWNLOADS: list[tuple[str, Path]] = [
-    (
-        "https://urbanemissions.info/wp-content/uploads/emissioninventories/ueinfo_hyderabad_2018emi_v2026.3.rar",
-        RAW_DIR / "urbanemissions" / "ueinfo_hyderabad_2018emi_v2026.3.rar",
-    ),
-    (
-        "https://urbanemissions.info/wp-content/uploads/emissioninventories/ueinfo_hyderabad_2030emi_v2026.3.rar",
-        RAW_DIR / "urbanemissions" / "ueinfo_hyderabad_2030emi_v2026.3.rar",
-    ),
-    (
-        "https://zenodo.org/api/records/6919069/files/APnA_50airsheds_PM25_Source_Apportionment_CAMxOutputs.csv/content",
-        RAW_DIR / "urbanemissions" / "APnA_50airsheds_PM25_Source_Apportionment_CAMxOutputs.csv",
-    ),
-    (
-        "https://data.humdata.org/dataset/9189d34b-b23b-4722-859a-eb40d07b0aa4/resource/fbe31b42-6e78-4285-a46e-3ee47c768274/download/ind_pm2_5_source.csv",
-        RAW_DIR / "climate_trace" / "ind_pm2_5_source.csv",
-    ),
-    (
-        "https://zenodo.org/api/records/18673989/files/hyderabad-in-1269843.zip/content",
-        RAW_DIR / "cpcb_openaq" / "hyderabad-in-1269843.zip",
-    ),
-    (
-        "https://firms.modaps.eosdis.nasa.gov/data/active_fire/noaa-20-viirs-c2/csv/J1_VIIRS_C2_South_Asia_7d.csv",
-        RAW_DIR / "firms_sat" / "J1_VIIRS_C2_South_Asia_7d.csv",
-    ),
-    (
-        "https://firms.modaps.eosdis.nasa.gov/data/active_fire/modis-c6.1/csv/MODIS_C6_1_South_Asia_7d.csv",
-        RAW_DIR / "firms_sat" / "MODIS_C6_1_South_Asia_7d.csv",
-    ),
-    (
-        "https://airquality.cpcb.gov.in/caaqms/iit_rss_feed_with_coordinates",
-        RAW_DIR / "cpcb_openaq" / "cpcb_live_snapshot.json",
-    ),
-]
+
+def get_pinned_downloads(cfg: AirshedConfig) -> list[tuple[str, Path]]:
+    return [
+        (cfg.ue_2018_url, RAW_DIR / "urbanemissions" / Path(cfg.ue_2018_url).name),
+        (cfg.ue_2030_url, RAW_DIR / "urbanemissions" / Path(cfg.ue_2030_url).name),
+        (
+            "https://zenodo.org/api/records/6919069/files/APnA_50airsheds_PM25_Source_Apportionment_CAMxOutputs.csv/content",
+            RAW_DIR / "urbanemissions" / "APnA_50airsheds_PM25_Source_Apportionment_CAMxOutputs.csv",
+        ),
+        (
+            "https://data.humdata.org/dataset/9189d34b-b23b-4722-859a-eb40d07b0aa4/resource/fbe31b42-6e78-4285-a46e-3ee47c768274/download/ind_pm2_5_source.csv",
+            RAW_DIR / "climate_trace" / "ind_pm2_5_source.csv",
+        ),
+        (
+            "https://firms.modaps.eosdis.nasa.gov/data/active_fire/noaa-20-viirs-c2/csv/J1_VIIRS_C2_South_Asia_7d.csv",
+            RAW_DIR / "firms_sat" / "J1_VIIRS_C2_South_Asia_7d.csv",
+        ),
+        (
+            "https://firms.modaps.eosdis.nasa.gov/data/active_fire/modis-c6.1/csv/MODIS_C6_1_South_Asia_7d.csv",
+            RAW_DIR / "firms_sat" / "MODIS_C6_1_South_Asia_7d.csv",
+        ),
+        (
+            "https://airquality.cpcb.gov.in/caaqms/iit_rss_feed_with_coordinates",
+            RAW_DIR / "cpcb_openaq" / "cpcb_live_snapshot.json",
+        ),
+    ]
 
 CPCB_HOURLY_PARQUET_URL = (
     "https://github.com/Vonter/india-cpcb-aqi/releases/download/dataset/"
@@ -89,11 +83,11 @@ def download_with_retry(url: str, dest: Path, force: bool = False) -> Path:
     raise RuntimeError(f"Failed to download {url}")
 
 
-def extract_archives() -> None:
+def extract_archives(cfg: AirshedConfig | None = None) -> None:
+    city_cfg = cfg or get_airshed_config()
     targets = [
-        (RAW_DIR / "urbanemissions" / "ueinfo_hyderabad_2018emi_v2026.3.rar", RAW_DIR / "urbanemissions" / "2018"),
-        (RAW_DIR / "urbanemissions" / "ueinfo_hyderabad_2030emi_v2026.3.rar", RAW_DIR / "urbanemissions" / "2030"),
-        (RAW_DIR / "cpcb_openaq" / "hyderabad-in-1269843.zip", RAW_DIR / "cpcb_openaq" / "hyderabad_zenodo"),
+        (RAW_DIR / "urbanemissions" / Path(city_cfg.ue_2018_url).name, RAW_DIR / "urbanemissions" / str(city_cfg.ue_year)),
+        (RAW_DIR / "urbanemissions" / Path(city_cfg.ue_2030_url).name, RAW_DIR / "urbanemissions" / "2030"),
     ]
     for archive_path, dest_dir in targets:
         if not archive_path.exists():
@@ -104,9 +98,10 @@ def extract_archives() -> None:
         subprocess.run(["tar", "-xf", str(archive_path), "-C", str(dest_dir)], check=True)
 
 
-def extract_hyderabad_cpcb_hourly(start_date: str = "2022-01-01") -> Path:
-    """Stream-filter ONLY Hyderabad CPCB stations from the national hourly Parquet via DuckDB."""
-    out_path = RAW_DIR / "cpcb_openaq" / "hyderabad_cpcb_hourly.parquet"
+def extract_city_cpcb_hourly(city: str | None = None, start_date: str = "2022-01-01") -> Path:
+    """Stream-filter CPCB hourly rows for the configured city via DuckDB."""
+    cfg = get_airshed_config(city)
+    out_path = RAW_DIR / "cpcb_openaq" / f"{cfg.ue_slug}_cpcb_hourly.parquet"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     con = duckdb.connect()
     con.execute("INSTALL httpfs; LOAD httpfs;")
@@ -114,7 +109,7 @@ def extract_hyderabad_cpcb_hourly(start_date: str = "2022-01-01") -> Path:
         COPY (
             SELECT *
             FROM read_parquet('{CPCB_HOURLY_PARQUET_URL}')
-            WHERE lower("City") LIKE '%hyderabad%'
+            WHERE lower("City") LIKE '%{cfg.cpcb_city_query}%'
               AND "Timestamp" >= TIMESTAMP '{start_date} 00:00:00'
             ORDER BY "Station ID", "Timestamp"
         ) TO '{out_path.as_posix()}' (FORMAT PARQUET, COMPRESSION ZSTD)
@@ -123,8 +118,9 @@ def extract_hyderabad_cpcb_hourly(start_date: str = "2022-01-01") -> Path:
     return out_path
 
 
-def download_openmeteo_archive() -> Path:
-    """Download 2022-2026 hourly meteorology + PBLH for Hyderabad and persist as Parquet."""
+def download_openmeteo_archive(city: str | None = None) -> Path:
+    """Download 2022-2026 hourly meteorology + PBLH for the configured airshed."""
+    cfg = get_airshed_config(city)
     meteo_dir = RAW_DIR / "meteo"
     meteo_dir.mkdir(parents=True, exist_ok=True)
     ranges = [
@@ -136,9 +132,9 @@ def download_openmeteo_archive() -> Path:
     ]
     frames: list[pd.DataFrame] = []
     for yr, s, e in ranges:
-        json_path = meteo_dir / f"openmeteo_hyderabad_{yr}.json"
+        json_path = meteo_dir / f"openmeteo_{cfg.ue_slug}_{yr}.json"
         url = (
-            "https://archive-api.open-meteo.com/v1/archive?latitude=17.45&longitude=78.45"
+            f"https://archive-api.open-meteo.com/v1/archive?latitude={cfg.center_lat}&longitude={cfg.center_lon}"
             f"&start_date={s}&end_date={e}"
             "&hourly=temperature_2m,relative_humidity_2m,precipitation,surface_pressure,"
             "wind_speed_10m,wind_direction_10m,boundary_layer_height"
@@ -152,21 +148,22 @@ def download_openmeteo_archive() -> Path:
 
     full = pd.concat(frames, ignore_index=True).sort_values("timestamp_utc").drop_duplicates("timestamp_utc")
     full["pblh_is_missing"] = full["boundary_layer_height"].isna()
-    out_path = meteo_dir / "hyderabad_openmeteo_hourly.parquet"
+    out_path = meteo_dir / f"{cfg.ue_slug}_openmeteo_hourly.parquet"
     full.to_parquet(out_path, index=False)
     return out_path
 
 
-def run_all(include_cpcb_history: bool = True) -> None:
-    for url, dest in PINNED_DOWNLOADS:
+def run_all(city: str | None = None, include_cpcb_history: bool = True) -> None:
+    cfg = get_airshed_config(city)
+    for url, dest in get_pinned_downloads(cfg):
         download_with_retry(url, dest)
         logger.info("Verified %s (%s)", dest.name, sha256_file(dest)[:12])
-    extract_archives()
-    meteo_pq = download_openmeteo_archive()
+    extract_archives(cfg)
+    meteo_pq = download_openmeteo_archive(city=cfg.city_name)
     logger.info("Saved Open-Meteo archive -> %s", meteo_pq)
     if include_cpcb_history:
-        cpcb_pq = extract_hyderabad_cpcb_hourly()
-        logger.info("Saved Hyderabad CPCB hourly -> %s", cpcb_pq)
+        cpcb_pq = extract_city_cpcb_hourly(city=cfg.city_name)
+        logger.info("Saved %s CPCB hourly -> %s", cfg.city_name, cpcb_pq)
 
 
 if __name__ == "__main__":

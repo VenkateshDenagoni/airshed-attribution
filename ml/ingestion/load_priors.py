@@ -1,4 +1,4 @@
-"""Build unified 0.01 deg Hyderabad airshed priors, point sources, and fire tables."""
+"""Build unified 0.01 deg airshed priors, point sources, and fire tables."""
 
 from __future__ import annotations
 
@@ -15,7 +15,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from ml.ingestion.spatial_index import CITY_BBOX, UPWIND_BUFFER_BBOX, AirshedSpatialIndex
+from ml.config import AirshedConfig, get_airshed_config
+from ml.ingestion.spatial_index import AirshedSpatialIndex, bbox_mask
 
 logger = logging.getLogger(__name__)
 
@@ -53,21 +54,24 @@ def _parse_centroid(val: object) -> tuple[float, float]:
 
 
 def load_urbanemissions_grid(
-    year: int = 2018,
+    year: int | None = None,
     ue_dir: Path | None = None,
     sectors: Sequence[str] = SECTORS,
+    city: str | None = None,
 ) -> pd.DataFrame:
     """Load and unify UrbanEmissions 0.01 deg CSVs, reconstructing PM2.5 = FPRM + PEC + POA."""
-    base_dir = ue_dir or (RAW_DIR / "urbanemissions" / str(year))
+    cfg = get_airshed_config(city)
+    target_year = cfg.ue_year if year is None else year
+    base_dir = ue_dir or (RAW_DIR / "urbanemissions" / str(target_year))
     frames: list[pd.DataFrame] = []
 
     for sector in sectors:
-        csv_path = base_dir / f"hyderabad_gridemi_{year}_{sector}.csv"
+        csv_path = base_dir / f"{cfg.ue_slug}_gridemi_{target_year}_{sector}.csv"
         if not csv_path.exists():
             raise FileNotFoundError(f"Missing UrbanEmissions sector CSV: {csv_path}")
         df = pd.read_csv(csv_path)
         df["sector"] = sector
-        df["year"] = year
+        df["year"] = target_year
         df["grid_id"] = df["ix"].astype(int).map(lambda v: f"{v:02d}") + "_" + df["iy"].astype(int).map(lambda v: f"{v:02d}")
         for col in UE_SPECIES:
             df[col] = pd.to_numeric(df[col], errors="raise").astype(np.float64)
@@ -106,14 +110,16 @@ def load_urbanemissions_grid(
 def load_climate_trace_sources(
     csv_path: Path | None = None,
     preferred_year: int = 2025,
+    city: str | None = None,
 ) -> pd.DataFrame:
-    """Parse Climate TRACE India PM2.5 sources and clip to the Hyderabad upwind ring."""
+    """Parse Climate TRACE India PM2.5 sources and clip to the configured upwind ring."""
+    cfg = get_airshed_config(city)
     path = csv_path or (RAW_DIR / "climate_trace" / "ind_pm2_5_source.csv")
     df = pd.read_csv(path)
     coords = df["centroid"].map(_parse_centroid)
     df["longitude"] = [c[0] for c in coords]
     df["latitude"] = [c[1] for c in coords]
-    df = df[UPWIND_BUFFER_BBOX.mask(df)].copy()
+    df = df[bbox_mask(cfg.upwind_bbox, df)].copy()
 
     # Keep preferred full-year snapshot where present, otherwise most recent available year per asset
     df["year"] = pd.to_numeric(df["year"], errors="coerce").astype("Int64")
@@ -127,7 +133,7 @@ def load_climate_trace_sources(
 
     df["emissions_tpy"] = pd.to_numeric(df["emissionsQuantity"], errors="coerce").fillna(0.0)
     df["emissions_ug_s"] = df["emissions_tpy"] * TONS_PER_YEAR_TO_UG_PER_S
-    df["in_city_grid"] = CITY_BBOX.mask(df)
+    df["in_city_grid"] = bbox_mask(cfg.city_bbox, df)
     keep_cols = [
         "id",
         "name",
@@ -145,8 +151,9 @@ def load_climate_trace_sources(
     return df[keep_cols].sort_values("emissions_tpy", ascending=False).reset_index(drop=True)
 
 
-def load_firms_fires(firms_dir: Path | None = None) -> pd.DataFrame:
-    """Load downloaded NASA FIRMS CSVs clipped to the Hyderabad upwind ring."""
+def load_firms_fires(firms_dir: Path | None = None, city: str | None = None) -> pd.DataFrame:
+    """Load downloaded NASA FIRMS CSVs clipped to the configured airshed upwind ring."""
+    cfg = get_airshed_config(city)
     base_dir = firms_dir or (RAW_DIR / "firms_sat")
     csv_files = sorted(base_dir.glob("*.csv"))
     if not csv_files:
@@ -158,7 +165,7 @@ def load_firms_fires(firms_dir: Path | None = None) -> pd.DataFrame:
         if df.empty or "latitude" not in df.columns or "longitude" not in df.columns:
             continue
         df["source_file"] = path.name
-        df = df[UPWIND_BUFFER_BBOX.mask(df)].copy()
+        df = df[bbox_mask(cfg.upwind_bbox, df)].copy()
         if not df.empty:
             parts.append(df)
 
@@ -179,8 +186,9 @@ def load_firms_fires(firms_dir: Path | None = None) -> pd.DataFrame:
     return combined.reset_index(drop=True)
 
 
-def plot_prior_heatmap(grid_df: pd.DataFrame, out_path: Path) -> Path:
-    """Save a 1 km emission heatmap over Hyderabad checking total PM2.5 and key sectors."""
+def plot_prior_heatmap(grid_df: pd.DataFrame, out_path: Path, cfg: AirshedConfig | None = None) -> Path:
+    """Save a 1 km emission heatmap over the configured airshed checking total PM2.5 and sectors."""
+    city_label = cfg.city_name if cfg else get_airshed_config().city_name
     total = (
         grid_df.groupby(["iy", "ix", "midlat", "midlong"], as_index=False)["pm2_5_tpy"]
         .sum()
@@ -195,7 +203,7 @@ def plot_prior_heatmap(grid_df: pd.DataFrame, out_path: Path) -> Path:
         cmap="inferno",
         aspect="auto",
     )
-    axes[0].set_title("Hyderabad 0.01 deg Prior PM2.5 (log1p tpy)")
+    axes[0].set_title(f"{city_label} 0.01 deg Prior PM2.5 (log1p tpy)")
     axes[0].set_xlabel("Longitude (EPSG:4326)")
     axes[0].set_ylabel("Latitude (EPSG:4326)")
     fig.colorbar(im0, ax=axes[0], label="log(1 + t/yr)")
@@ -212,27 +220,28 @@ def plot_prior_heatmap(grid_df: pd.DataFrame, out_path: Path) -> Path:
     return out_path
 
 
-def build_all_priors(year: int = 2018) -> dict[str, Path]:
+def build_all_priors(year: int | None = None, city: str | None = None) -> dict[str, Path]:
     """Run Week 1 prior ingestion and write Parquet + heatmap artifacts."""
+    cfg = get_airshed_config(city)
     PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
-    grid_df = load_urbanemissions_grid(year=year)
+    grid_df = load_urbanemissions_grid(year=year, city=cfg.city_name)
     grid_out = PROCESSED_DIR / "airshed_grid.parquet"
     grid_df.to_parquet(grid_out, index=False)
 
-    # Validate spatial KD-Tree roundtrip
-    idx = AirshedSpatialIndex(grid_df)
-    sample = idx.nearest_cell(17.45595, 78.43322)  # Sanathnagar station
-    logger.info("Sample Sanathnagar snap -> %s", sample)
+    # Validate spatial KD-Tree roundtrip around airshed center
+    idx = AirshedSpatialIndex(grid_df, ref_lat=cfg.center_lat, ref_lon=cfg.center_lon)
+    sample = idx.nearest_cell(cfg.center_lat, cfg.center_lon)
+    logger.info("Sample airshed center snap -> %s", sample)
 
-    ct_df = load_climate_trace_sources()
+    ct_df = load_climate_trace_sources(city=cfg.city_name)
     ct_out = PROCESSED_DIR / "point_sources.parquet"
     ct_df.to_parquet(ct_out, index=False)
 
-    firms_df = load_firms_fires()
+    firms_df = load_firms_fires(city=cfg.city_name)
     firms_out = PROCESSED_DIR / "firms_fires.parquet"
     firms_df.to_parquet(firms_out, index=False)
 
-    plot_out = plot_prior_heatmap(grid_df, PROCESSED_DIR / "hyderabad_prior_pm25.png")
+    plot_out = plot_prior_heatmap(grid_df, PROCESSED_DIR / f"{cfg.ue_slug}_prior_pm25.png", cfg=cfg)
     return {
         "airshed_grid": grid_out,
         "point_sources": ct_out,

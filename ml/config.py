@@ -1,0 +1,128 @@
+"""Configurable airshed registry supporting pilot and multi-city Indian deployments."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+
+
+@dataclass(frozen=True)
+class BoundingBox:
+    """Geographic bounding box in EPSG:4326 decimal degrees."""
+
+    min_lon: float
+    min_lat: float
+    max_lon: float
+    max_lat: float
+
+    def expand(self, margin_deg: float) -> BoundingBox:
+        return BoundingBox(
+            min_lon=self.min_lon - margin_deg,
+            min_lat=self.min_lat - margin_deg,
+            max_lon=self.max_lon + margin_deg,
+            max_lat=self.max_lat + margin_deg,
+        )
+
+
+@dataclass(frozen=True)
+class AirshedConfig:
+    """City-level airshed configuration for ingestion, modeling, and serving."""
+
+    city_name: str
+    ue_slug: str
+    cpcb_city_query: str
+    camx_city_name: str
+    center_lat: float
+    center_lon: float
+    city_bbox: BoundingBox
+    upwind_margin_deg: float = 1.5
+    ue_year: int = 2018
+    ue_release: str = "v2026.3"
+
+    @property
+    def upwind_bbox(self) -> BoundingBox:
+        return self.city_bbox.expand(self.upwind_margin_deg)
+
+    @property
+    def ue_2018_url(self) -> str:
+        return (
+            "https://urbanemissions.info/wp-content/uploads/emissioninventories/"
+            f"ueinfo_{self.ue_slug}_{self.ue_year}emi_{self.ue_release}.rar"
+        )
+
+    @property
+    def ue_2030_url(self) -> str:
+        return (
+            "https://urbanemissions.info/wp-content/uploads/emissioninventories/"
+            f"ueinfo_{self.ue_slug}_2030emi_{self.ue_release}.rar"
+        )
+
+
+CITY_REGISTRY: dict[str, AirshedConfig] = {
+    "hyderabad": AirshedConfig(
+        city_name="Hyderabad",
+        ue_slug="hyderabad",
+        cpcb_city_query="hyderabad",
+        camx_city_name="Hyderabad",
+        center_lat=17.45,
+        center_lon=78.45,
+        city_bbox=BoundingBox(min_lon=78.15, min_lat=17.15, max_lon=78.75, max_lat=17.75),
+    ),
+    "bengaluru": AirshedConfig(
+        city_name="Bengaluru",
+        ue_slug="bengaluru",
+        cpcb_city_query="bengaluru",
+        camx_city_name="Bengaluru",
+        center_lat=12.97,
+        center_lon=77.59,
+        city_bbox=BoundingBox(min_lon=77.25, min_lat=12.65, max_lon=77.95, max_lat=13.30),
+    ),
+    "chennai": AirshedConfig(
+        city_name="Chennai",
+        ue_slug="chennai",
+        cpcb_city_query="chennai",
+        camx_city_name="Chennai",
+        center_lat=13.08,
+        center_lon=80.27,
+        city_bbox=BoundingBox(min_lon=79.95, min_lat=12.75, max_lon=80.55, max_lat=13.40),
+    ),
+    "pune": AirshedConfig(
+        city_name="Pune",
+        ue_slug="pune",
+        cpcb_city_query="pune",
+        camx_city_name="Pune-Pimpri-Chinchwad",
+        center_lat=18.52,
+        center_lon=73.85,
+        city_bbox=BoundingBox(min_lon=73.55, min_lat=18.25, max_lon=74.15, max_lat=18.80),
+    ),
+    "mumbai": AirshedConfig(
+        city_name="Mumbai",
+        ue_slug="mumbai",
+        cpcb_city_query="mumbai",
+        camx_city_name="Mumbai",
+        center_lat=19.07,
+        center_lon=72.88,
+        city_bbox=BoundingBox(min_lon=72.65, min_lat=18.80, max_lon=73.25, max_lat=19.40),
+    ),
+    "kolkata": AirshedConfig(
+        city_name="Kolkata",
+        ue_slug="kolkata",
+        cpcb_city_query="kolkata",
+        camx_city_name="Kolkata-Howarh",
+        center_lat=22.57,
+        center_lon=88.36,
+        city_bbox=BoundingBox(min_lon=88.05, min_lat=22.25, max_lon=88.70, max_lat=22.90),
+    ),
+}
+
+
+def get_airshed_config(city: str | None = None) -> AirshedConfig:
+    """Resolve AirshedConfig from explicit ``city`` or AIRSHED_CITY environment variable."""
+    key = (city or os.getenv("AIRSHED_CITY", "Hyderabad")).strip().lower()
+    if key not in CITY_REGISTRY:
+        available = ", ".join(sorted(cfg.city_name for cfg in CITY_REGISTRY.values()))
+        raise ValueError(f"Unknown airshed city '{key}'. Configured cities: {available}")
+    return CITY_REGISTRY[key]
