@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "airshed-attribution"
 version = "0.1.0"
-description = "Hyderabad Airshed Fusion: Prior-anchored 5-stage hybrid ML/physics engine for PM2.5 source attribution, policy simulation, and explainability"
+description = "Airshed Fusion: Prior-anchored 5-stage hybrid ML/physics engine for urban air-pollution source attribution, policy simulation, and explainability"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

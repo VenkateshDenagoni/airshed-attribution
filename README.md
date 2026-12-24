@@ -1,10 +1,10 @@
-# Hyderabad Airshed Fusion (`airshed-attribution`)
+# Airshed Fusion (`airshed-attribution`)
 
-Prior-anchored 5-stage hybrid ML/physics engine for **Hyderabad (0.01° × 0.01°)** PM₂.₅ source attribution, policy simulation, and explainability — running locally on a laptop CPU with open datasets.
+Prior-anchored 5-stage hybrid ML/physics engine for **urban air-pollution source attribution, policy simulation, and explainability** — running locally on a laptop CPU with open datasets (validated on the **Hyderabad 0.01° × 0.01° pilot airshed** and extensible across APnA/CPCB cities).
 
-- **Suggested GitHub name:** `hyderabad-airshed-fusion`
-- **Suggested GitHub description:** `Prior-anchored 5-stage hybrid ML/physics air-pollution source attribution engine for Hyderabad (0.01° grid): sensor DAE repair, CWT+XGBoost regional split, Bayesian dispersion MAP, PMF/CAMx surrogate, and TreeSHAP explainability.`
-- **Topics:** `air-quality`, `source-attribution`, `hyderabad`, `bayesian-inference`, `xgboost`, `pytorch`, `shap`, `fastapi`, `geospatial`, `environmental-ml`
+- **Suggested GitHub name:** `airshed-fusion` (or `airshed-attribution`)
+- **Suggested GitHub description:** `Prior-anchored 5-stage hybrid ML/physics engine for urban air-pollution source attribution, policy simulation, and explainability (Hyderabad 0.01° pilot airshed, extensible to other cities).`
+- **Topics:** `air-quality`, `source-attribution`, `bayesian-inference`, `xgboost`, `pytorch`, `shap`, `fastapi`, `geospatial`, `environmental-ml`, `india`
 
 ## Architecture Overview
 
