@@ -1,0 +1,48 @@
+"""Unit tests for Week 1 ingestion, spatial indexing, and mass balance."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+
+from ml.ingestion.fetch_live import SQLiteTTLCache, _parse_cpcb_timestamp_utc
+from ml.ingestion.load_priors import SECTORS, load_urbanemissions_grid
+from ml.ingestion.spatial_index import CITY_BBOX, AirshedSpatialIndex, latlon_to_local_km
+
+
+def test_latlon_to_local_km_origin_zero() -> None:
+    dx, dy = latlon_to_local_km(17.45, 78.45, ref_lat=17.45, ref_lon=78.45)
+    assert np.isclose(dx, 0.0)
+    assert np.isclose(dy, 0.0)
+
+
+def test_sqlite_ttl_cache_roundtrip(tmp_path: Path) -> None:
+    cache = SQLiteTTLCache(db_path=tmp_path / "cache.sqlite", default_ttl_minutes=30)
+    assert cache.get("missing") is None
+    cache.set("k1", {"station": "Sanathnagar", "pm2_5": 88.5})
+    assert cache.get("k1") == {"station": "Sanathnagar", "pm2_5": 88.5}
+    assert cache.get("k1", ttl_seconds=-1) is None
+
+
+def test_cpcb_timestamp_ist_to_utc() -> None:
+    utc_iso = _parse_cpcb_timestamp_utc("24-12-2026 15:00:00")
+    assert utc_iso == "2026-12-24T09:30:00+00:00"
+
+
+def test_urbanemissions_grid_schema_and_mass_conservation() -> None:
+    grid_path = Path("data/raw/urbanemissions/2018")
+    if not grid_path.exists():
+        return
+    df = load_urbanemissions_grid(year=2018, ue_dir=grid_path)
+    assert len(df) == 3600 * len(SECTORS)
+    assert int(df.isna().sum().sum()) == 0
+    assert df["midlong"].between(CITY_BBOX.min_lon, CITY_BBOX.max_lon).all()
+    assert df["midlat"].between(CITY_BBOX.min_lat, CITY_BBOX.max_lat).all()
+    reconstructed = df["FPRM"] + df["PEC"] + df["POA"]
+    assert np.allclose(df["pm2_5_tpy"], reconstructed, atol=1e-10)
+
+    idx = AirshedSpatialIndex(df)
+    snapped = idx.nearest_cell(17.45595, 78.43322)
+    assert snapped["distance_km"] < 1.0
+    assert isinstance(snapped["grid_id"], str)

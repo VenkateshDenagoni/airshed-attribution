@@ -1,0 +1,253 @@
+"""Build unified 0.01 deg Hyderabad airshed priors, point sources, and fire tables."""
+
+from __future__ import annotations
+
+import ast
+import json
+import logging
+from collections.abc import Sequence
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+
+from ml.ingestion.spatial_index import CITY_BBOX, UPWIND_BUFFER_BBOX, AirshedSpatialIndex
+
+logger = logging.getLogger(__name__)
+
+ROOT_DIR = Path(__file__).resolve().parents[2]
+RAW_DIR = ROOT_DIR / "data" / "raw"
+PROCESSED_DIR = ROOT_DIR / "data" / "processed"
+
+TONS_PER_YEAR_TO_UG_PER_S = 1e12 / (365.0 * 86_400.0)
+SECTORS: tuple[str, ...] = (
+    "airport",
+    "bricks",
+    "const",
+    "cook",
+    "dgset",
+    "dust",
+    "heat",
+    "indheavy",
+    "indlight",
+    "light",
+    "road",
+    "waste",
+)
+UE_SPECIES = ("FPRM", "CPRM", "PEC", "POA", "NO", "NO2", "CO", "SO2", "NMVOC")
+
+
+def _parse_centroid(val: object) -> tuple[float, float]:
+    if isinstance(val, dict):
+        return float(val["longitude"]), float(val["latitude"])
+    text = str(val).strip()
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        parsed = ast.literal_eval(text)
+    return float(parsed["longitude"]), float(parsed["latitude"])
+
+
+def load_urbanemissions_grid(
+    year: int = 2018,
+    ue_dir: Path | None = None,
+    sectors: Sequence[str] = SECTORS,
+) -> pd.DataFrame:
+    """Load and unify UrbanEmissions 0.01 deg CSVs, reconstructing PM2.5 = FPRM + PEC + POA."""
+    base_dir = ue_dir or (RAW_DIR / "urbanemissions" / str(year))
+    frames: list[pd.DataFrame] = []
+
+    for sector in sectors:
+        csv_path = base_dir / f"hyderabad_gridemi_{year}_{sector}.csv"
+        if not csv_path.exists():
+            raise FileNotFoundError(f"Missing UrbanEmissions sector CSV: {csv_path}")
+        df = pd.read_csv(csv_path)
+        df["sector"] = sector
+        df["year"] = year
+        df["grid_id"] = df["ix"].astype(int).map(lambda v: f"{v:02d}") + "_" + df["iy"].astype(int).map(lambda v: f"{v:02d}")
+        for col in UE_SPECIES:
+            df[col] = pd.to_numeric(df[col], errors="raise").astype(np.float64)
+        df["pm2_5_tpy"] = df["FPRM"] + df["PEC"] + df["POA"]
+        df["pm10_tpy"] = df["pm2_5_tpy"] + df["CPRM"]
+        df["pm2_5_ug_s"] = df["pm2_5_tpy"] * TONS_PER_YEAR_TO_UG_PER_S
+        df["no2_ug_s"] = df["NO2"] * TONS_PER_YEAR_TO_UG_PER_S
+        df["so2_ug_s"] = df["SO2"] * TONS_PER_YEAR_TO_UG_PER_S
+        df["co_ug_s"] = df["CO"] * TONS_PER_YEAR_TO_UG_PER_S
+        frames.append(df)
+
+    combined = pd.concat(frames, ignore_index=True)
+    if combined.isna().any().any():
+        bad_cols = combined.columns[combined.isna().any()].tolist()
+        raise ValueError(f"NaN values detected in UrbanEmissions prior grid columns: {bad_cols}")
+
+    ordered_cols = [
+        "grid_id",
+        "ix",
+        "iy",
+        "midlong",
+        "midlat",
+        "sector",
+        "year",
+        *UE_SPECIES,
+        "pm2_5_tpy",
+        "pm10_tpy",
+        "pm2_5_ug_s",
+        "no2_ug_s",
+        "so2_ug_s",
+        "co_ug_s",
+    ]
+    return combined[ordered_cols].sort_values(["sector", "iy", "ix"]).reset_index(drop=True)
+
+
+def load_climate_trace_sources(
+    csv_path: Path | None = None,
+    preferred_year: int = 2025,
+) -> pd.DataFrame:
+    """Parse Climate TRACE India PM2.5 sources and clip to the Hyderabad upwind ring."""
+    path = csv_path or (RAW_DIR / "climate_trace" / "ind_pm2_5_source.csv")
+    df = pd.read_csv(path)
+    coords = df["centroid"].map(_parse_centroid)
+    df["longitude"] = [c[0] for c in coords]
+    df["latitude"] = [c[1] for c in coords]
+    df = df[UPWIND_BUFFER_BBOX.mask(df)].copy()
+
+    # Keep preferred full-year snapshot where present, otherwise most recent available year per asset
+    df["year"] = pd.to_numeric(df["year"], errors="coerce").astype("Int64")
+    has_preferred = df[df["year"] == preferred_year]
+    if not has_preferred.empty:
+        df = df.sort_values(["id", "year"]).drop_duplicates(subset=["id", "subsector"], keep="last")
+        # Prefer exact preferred_year when available for an asset
+        pref_keys = set(zip(has_preferred["id"], has_preferred["subsector"]))
+        mask_keep = (df["year"] == preferred_year) | (~pd.Series(list(zip(df["id"], df["subsector"])), index=df.index).isin(pref_keys))
+        df = pd.concat([has_preferred, df[mask_keep & (df["year"] != preferred_year)]], ignore_index=True)
+
+    df["emissions_tpy"] = pd.to_numeric(df["emissionsQuantity"], errors="coerce").fillna(0.0)
+    df["emissions_ug_s"] = df["emissions_tpy"] * TONS_PER_YEAR_TO_UG_PER_S
+    df["in_city_grid"] = CITY_BBOX.mask(df)
+    keep_cols = [
+        "id",
+        "name",
+        "sector",
+        "subsector",
+        "sourceType",
+        "assetType",
+        "longitude",
+        "latitude",
+        "in_city_grid",
+        "emissions_tpy",
+        "emissions_ug_s",
+        "year",
+    ]
+    return df[keep_cols].sort_values("emissions_tpy", ascending=False).reset_index(drop=True)
+
+
+def load_firms_fires(firms_dir: Path | None = None) -> pd.DataFrame:
+    """Load downloaded NASA FIRMS CSVs clipped to the Hyderabad upwind ring."""
+    base_dir = firms_dir or (RAW_DIR / "firms_sat")
+    csv_files = sorted(base_dir.glob("*.csv"))
+    if not csv_files:
+        return pd.DataFrame(columns=["latitude", "longitude", "acq_date", "acq_time", "frp", "confidence", "satellite"])
+
+    parts: list[pd.DataFrame] = []
+    for path in csv_files:
+        df = pd.read_csv(path)
+        if df.empty or "latitude" not in df.columns or "longitude" not in df.columns:
+            continue
+        df["source_file"] = path.name
+        df = df[UPWIND_BUFFER_BBOX.mask(df)].copy()
+        if not df.empty:
+            parts.append(df)
+
+    if not parts:
+        return pd.DataFrame(columns=["latitude", "longitude", "acq_date", "acq_time", "frp", "confidence", "satellite", "source_file"])
+
+    combined = pd.concat(parts, ignore_index=True)
+    combined["frp"] = pd.to_numeric(combined["frp"], errors="coerce").fillna(0.0)
+    # VIIRS reports confidence as categorical ("nominal"/"high") while MODIS uses 0..100 integers
+    if "confidence" in combined.columns:
+        combined["confidence"] = combined["confidence"].astype(str)
+    if "acq_time" in combined.columns:
+        combined["acq_time"] = combined["acq_time"].astype(str).str.zfill(4)
+    if "satellite" in combined.columns:
+        combined["satellite"] = combined["satellite"].astype(str)
+    if "version" in combined.columns:
+        combined["version"] = combined["version"].astype(str)
+    return combined.reset_index(drop=True)
+
+
+def plot_prior_heatmap(grid_df: pd.DataFrame, out_path: Path) -> Path:
+    """Save a 1 km emission heatmap over Hyderabad checking total PM2.5 and key sectors."""
+    total = (
+        grid_df.groupby(["iy", "ix", "midlat", "midlong"], as_index=False)["pm2_5_tpy"]
+        .sum()
+    )
+    pivot = total.pivot(index="midlat", columns="midlong", values="pm2_5_tpy")
+
+    fig, axes = plt.subplots(1, 2, figsize=(13, 5.2), dpi=150)
+    im0 = axes[0].imshow(
+        np.log1p(pivot.to_numpy()),
+        origin="lower",
+        extent=[pivot.columns.min(), pivot.columns.max(), pivot.index.min(), pivot.index.max()],
+        cmap="inferno",
+        aspect="auto",
+    )
+    axes[0].set_title("Hyderabad 0.01 deg Prior PM2.5 (log1p tpy)")
+    axes[0].set_xlabel("Longitude (EPSG:4326)")
+    axes[0].set_ylabel("Latitude (EPSG:4326)")
+    fig.colorbar(im0, ax=axes[0], label="log(1 + t/yr)")
+
+    sector_totals = grid_df.groupby("sector")["pm2_5_tpy"].sum().sort_values(ascending=True)
+    axes[1].barh(sector_totals.index, sector_totals.values, color="#2b6cb0")
+    axes[1].set_title("Annual PM2.5 Prior by Sector (tons/year)")
+    axes[1].set_xlabel("PM2.5 = FPRM + PEC + POA (t/yr)")
+    fig.tight_layout()
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, bbox_inches="tight")
+    plt.close(fig)
+    return out_path
+
+
+def build_all_priors(year: int = 2018) -> dict[str, Path]:
+    """Run Week 1 prior ingestion and write Parquet + heatmap artifacts."""
+    PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
+    grid_df = load_urbanemissions_grid(year=year)
+    grid_out = PROCESSED_DIR / "airshed_grid.parquet"
+    grid_df.to_parquet(grid_out, index=False)
+
+    # Validate spatial KD-Tree roundtrip
+    idx = AirshedSpatialIndex(grid_df)
+    sample = idx.nearest_cell(17.45595, 78.43322)  # Sanathnagar station
+    logger.info("Sample Sanathnagar snap -> %s", sample)
+
+    ct_df = load_climate_trace_sources()
+    ct_out = PROCESSED_DIR / "point_sources.parquet"
+    ct_df.to_parquet(ct_out, index=False)
+
+    firms_df = load_firms_fires()
+    firms_out = PROCESSED_DIR / "firms_fires.parquet"
+    firms_df.to_parquet(firms_out, index=False)
+
+    plot_out = plot_prior_heatmap(grid_df, PROCESSED_DIR / "hyderabad_prior_pm25.png")
+    return {
+        "airshed_grid": grid_out,
+        "point_sources": ct_out,
+        "firms_fires": firms_out,
+        "heatmap": plot_out,
+    }
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    outputs = build_all_priors(year=2018)
+    grid = pd.read_parquet(outputs["airshed_grid"])
+    pts = pd.read_parquet(outputs["point_sources"])
+    fires = pd.read_parquet(outputs["firms_fires"])
+    print(f"airshed_grid.parquet: {len(grid):,} rows, NaNs={int(grid.isna().sum().sum())}, PM2.5={grid['pm2_5_tpy'].sum():.2f} tpy")
+    print(f"point_sources.parquet: {len(pts):,} rows (point-source={int((pts['sourceType']=='point-source').sum())})")
+    print(f"firms_fires.parquet: {len(fires):,} active fire detections in upwind ring")
+    print(f"heatmap: {outputs['heatmap']}")
