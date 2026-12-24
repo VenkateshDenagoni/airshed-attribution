@@ -1,8 +1,9 @@
-"""Reproducible dataset downloader and Hyderabad-slice builder for Week 1."""
+"""Reproducible dataset downloader and multi-city slice builder."""
 
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import logging
 import subprocess
@@ -14,12 +15,17 @@ from pathlib import Path
 import duckdb
 import pandas as pd
 
-from ml.config import AirshedConfig, get_airshed_config
+from ml.config import ROOT_DIR, AirshedConfig, get_airshed_config
+from ml.ingestion.spatial_index import bbox_contains
 
 logger = logging.getLogger(__name__)
 
-ROOT_DIR = Path(__file__).resolve().parents[2]
 RAW_DIR = ROOT_DIR / "data" / "raw"
+
+CPCB_HOURLY_PARQUET_URL = (
+    "https://github.com/Vonter/india-cpcb-aqi/releases/download/dataset/"
+    "cpcb-hourly-air-quality.parquet"
+)
 
 
 def get_pinned_downloads(cfg: AirshedConfig) -> list[tuple[str, Path]]:
@@ -48,11 +54,6 @@ def get_pinned_downloads(cfg: AirshedConfig) -> list[tuple[str, Path]]:
         ),
     ]
 
-CPCB_HOURLY_PARQUET_URL = (
-    "https://github.com/Vonter/india-cpcb-aqi/releases/download/dataset/"
-    "cpcb-hourly-air-quality.parquet"
-)
-
 
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
@@ -67,17 +68,20 @@ def download_with_retry(url: str, dest: Path, force: bool = False) -> Path:
     if dest.exists() and dest.stat().st_size > 0 and not force:
         return dest
 
+    tmp = dest.with_name(dest.name + ".part")
     for attempt in range(5):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 airshed-attribution/0.1"})
-            with urllib.request.urlopen(req, timeout=60) as resp, open(dest, "wb") as out:
+            with urllib.request.urlopen(req, timeout=120) as resp, open(tmp, "wb") as out:
                 while True:
                     chunk = resp.read(65536)
                     if not chunk:
                         break
                     out.write(chunk)
+            tmp.replace(dest)
             return dest
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+            tmp.unlink(missing_ok=True)
             logger.warning("Download attempt %d failed for %s: %s", attempt + 1, url, exc)
             time.sleep(2 ** attempt)
     raise RuntimeError(f"Failed to download {url}")
@@ -86,8 +90,8 @@ def download_with_retry(url: str, dest: Path, force: bool = False) -> Path:
 def extract_archives(cfg: AirshedConfig | None = None) -> None:
     city_cfg = cfg or get_airshed_config()
     targets = [
-        (RAW_DIR / "urbanemissions" / Path(city_cfg.ue_2018_url).name, RAW_DIR / "urbanemissions" / str(city_cfg.ue_year)),
-        (RAW_DIR / "urbanemissions" / Path(city_cfg.ue_2030_url).name, RAW_DIR / "urbanemissions" / "2030"),
+        (RAW_DIR / "urbanemissions" / Path(city_cfg.ue_2018_url).name, city_cfg.raw_ue_dir(2018)),
+        (RAW_DIR / "urbanemissions" / Path(city_cfg.ue_2030_url).name, city_cfg.raw_ue_dir(2030)),
     ]
     for archive_path, dest_dir in targets:
         if not archive_path.exists():
@@ -98,18 +102,48 @@ def extract_archives(cfg: AirshedConfig | None = None) -> None:
         subprocess.run(["tar", "-xf", str(archive_path), "-C", str(dest_dir)], check=True)
 
 
+def _find_outer_ring_site_ids(cfg: AirshedConfig) -> list[str]:
+    snap_path = RAW_DIR / "cpcb_openaq" / "cpcb_live_snapshot.json"
+    if not snap_path.exists():
+        return []
+    raw = json.loads(snap_path.read_text(encoding="utf-8"))
+    outer_ids: list[str] = []
+    for st in raw.get("country", []):
+        for city_obj in st.get("citiesInState", []):
+            cid = str(city_obj.get("cityId", "")).lower()
+            if cfg.cpcb_city_query in cid:
+                continue
+            for s in city_obj.get("stationsInCity", []):
+                lat, lon = s.get("latitude"), s.get("longitude")
+                if (
+                    lat is not None
+                    and lon is not None
+                    and s.get("siteId")
+                    and bbox_contains(cfg.upwind_bbox, float(lon), float(lat))
+                ):
+                    outer_ids.append(str(s["siteId"]))
+    return outer_ids
+
+
 def extract_city_cpcb_hourly(city: str | None = None, start_date: str = "2022-01-01") -> Path:
-    """Stream-filter CPCB hourly rows for the configured city via DuckDB."""
+    """Stream-filter city + upwind-ring CPCB stations from the national hourly Parquet via DuckDB."""
     cfg = get_airshed_config(city)
     out_path = RAW_DIR / "cpcb_openaq" / f"{cfg.ue_slug}_cpcb_hourly.parquet"
     out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    outer_ids = _find_outer_ring_site_ids(cfg)
+    outer_clause = ""
+    if outer_ids:
+        quoted = ", ".join(f"'{sid}'" for sid in outer_ids)
+        outer_clause = f' OR "Station ID" IN ({quoted})'
+
     con = duckdb.connect()
     con.execute("INSTALL httpfs; LOAD httpfs;")
     query = f"""
         COPY (
             SELECT *
             FROM read_parquet('{CPCB_HOURLY_PARQUET_URL}')
-            WHERE lower("City") LIKE '%{cfg.cpcb_city_query}%'
+            WHERE (lower("City") LIKE '%{cfg.cpcb_city_query}%'{outer_clause})
               AND "Timestamp" >= TIMESTAMP '{start_date} 00:00:00'
             ORDER BY "Station ID", "Timestamp"
         ) TO '{out_path.as_posix()}' (FORMAT PARQUET, COMPRESSION ZSTD)
@@ -156,8 +190,15 @@ def download_openmeteo_archive(city: str | None = None) -> Path:
 def run_all(city: str | None = None, include_cpcb_history: bool = True) -> None:
     cfg = get_airshed_config(city)
     for url, dest in get_pinned_downloads(cfg):
-        download_with_retry(url, dest)
-        logger.info("Verified %s (%s)", dest.name, sha256_file(dest)[:12])
+        try:
+            download_with_retry(url, dest)
+            logger.info("Verified %s (%s)", dest.name, sha256_file(dest)[:12])
+        except RuntimeError as exc:
+            # 2030 archive is optional for cities where only 2018 exists
+            if "2030emi" in url:
+                logger.warning("Optional 2030 archive unavailable for %s: %s", cfg.city_name, exc)
+            else:
+                raise
     extract_archives(cfg)
     meteo_pq = download_openmeteo_archive(city=cfg.city_name)
     logger.info("Saved Open-Meteo archive -> %s", meteo_pq)
@@ -167,5 +208,10 @@ def run_all(city: str | None = None, include_cpcb_history: bool = True) -> None:
 
 
 if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--city", default=None)
+    args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    run_all()
+    run_all(city=args.city)

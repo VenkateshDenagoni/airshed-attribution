@@ -104,31 +104,53 @@ body {
 
 .card-header h2 {
   margin: 0;
-  font-size: 0.98rem;
+  font-size: 0.95rem;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .badge {
-  font-size: 0.74rem;
+  font-size: 0.72rem;
   padding: 3px 8px;
   border-radius: 999px;
   background: var(--panel-2);
   border: 1px solid var(--border);
   color: var(--muted);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .map-container {
-  height: 540px;
+  height: 600px;
   width: 100%;
   border-radius: 10px;
   overflow: hidden;
   border: 1px solid var(--border);
+  background: #0b1120;
+}
+
+.dark-osm-tiles {
+  filter: invert(100%) hue-rotate(180deg) brightness(94%) contrast(88%) saturate(45%);
+}
+
+.leaflet-control-attribution {
+  background: rgba(15, 23, 42, 0.88) !important;
+  color: #94a3b8 !important;
+  font-size: 0.65rem !important;
+  border-top-left-radius: 6px;
+}
+
+.leaflet-control-attribution a {
+  color: #38bdf8 !important;
 }
 
 .map-legend {
   display: flex;
   flex-wrap: wrap;
-  gap: 12px;
-  font-size: 0.76rem;
+  gap: 8px 12px;
+  font-size: 0.74rem;
   color: var(--muted);
 }
 
@@ -148,7 +170,7 @@ body {
 
 .sankey-box {
   width: 100%;
-  height: 310px;
+  height: 270px;
 }
 
 .shap-box {
@@ -218,6 +240,7 @@ body {
   border-radius: 7px;
   font-size: 0.78rem;
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .btn:hover {
@@ -227,13 +250,22 @@ body {
 .delta-banner {
   display: flex;
   flex-wrap: wrap;
-  gap: 14px;
+  gap: 6px 12px;
   align-items: center;
-  padding: 8px 12px;
+  padding: 8px 10px;
   border-radius: 8px;
   background: var(--panel-2);
   border: 1px solid var(--border);
-  font-size: 0.83rem;
+  font-size: 0.8rem;
+}
+
+.delta-pill {
+  white-space: nowrap;
+}
+
+.delta-arrow {
+  color: var(--accent);
+  margin-right: 4px;
 }
 
 .delta-good {
@@ -244,4 +276,83 @@ body {
 .delta-bad {
   color: var(--bad);
   font-weight: 600;
+}
+
+.controls-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
+
+.view-toggle {
+  display: flex;
+  gap: 6px;
+}
+
+.btn-active {
+  border-color: var(--accent);
+  background: rgba(56, 189, 248, 0.16);
+  color: #f8fafc;
+}
+
+.control-field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.control-field select {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  color: var(--text);
+  padding: 5px 8px;
+  border-radius: 7px;
+  font-size: 0.78rem;
+}
+
+.text-live {
+  color: var(--good) !important;
+}
+
+.india-note {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.india-table-wrap {
+  overflow-x: auto;
+}
+
+.india-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.78rem;
+}
+
+.india-table th,
+.india-table td {
+  padding: 7px 5px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.india-table th {
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.pill-free {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  background: rgba(34, 197, 94, 0.15);
+  color: var(--good);
+  border: 1px solid rgba(34, 197, 94, 0.35);
+  white-space: nowrap;
 }

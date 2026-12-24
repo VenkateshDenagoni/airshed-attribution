@@ -81,21 +81,44 @@ class Stage5ShapExplainer:
         explanations: dict[str, list[dict[str, Any]]] = {}
         for grp in POLICY_GROUPS:
             sv = np.asarray(self._explainers[grp].shap_values(X), dtype=np.float64).reshape(-1)
-            order = np.argsort(np.abs(sv))[::-1][:top_k]
-            drivers: list[dict[str, Any]] = []
-            for idx in order:
-                feat = self.feature_cols[int(idx)]
-                val = float(sv[int(idx)])
+            merged: dict[str, dict[str, Any]] = {}
+            for idx, feat in enumerate(self.feature_cols):
+                val = float(sv[idx])
                 fval = float(row_vals[feat])
-                label, _ = _FEATURE_LABELS.get(feat, (feat, ""))
+                if feat in {"hour_sin", "hour_cos"}:
+                    key = "hour_cycle"
+                    label = "Time-of-day cycle"
+                elif feat in {"doy_sin", "doy_cos"}:
+                    key = "seasonal_cycle"
+                    label = "Seasonal cycle"
+                else:
+                    key = feat
+                    label, _ = _FEATURE_LABELS.get(feat, (feat, ""))
+
+                if key in merged:
+                    merged[key]["shap_value"] += val
+                else:
+                    merged[key] = {
+                        "feature": key,
+                        "label": label,
+                        "shap_value": val,
+                        "feature_value": fval,
+                        "repr_feat": feat,
+                    }
+
+            ranked = sorted(merged.values(), key=lambda d: abs(d["shap_value"]), reverse=True)[:top_k]
+            drivers: list[dict[str, Any]] = []
+            for item in ranked:
+                val = float(item["shap_value"])
+                fval = float(item["feature_value"])
                 drivers.append(
                     {
-                        "feature": feat,
-                        "label": label,
+                        "feature": str(item["feature"]),
+                        "label": str(item["label"]),
                         "shap_value": round(val, 4),
                         "feature_value": round(fval, 3),
                         "direction": "up" if val >= 0 else "down",
-                        "explanation": _format_driver_text(feat, val, fval, grp),
+                        "explanation": _format_driver_text(str(item["repr_feat"]), val, fval, grp),
                     }
                 )
             explanations[grp] = drivers

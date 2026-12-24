@@ -17,26 +17,33 @@ import torch
 from evaluation.ablations import run_ablation_benchmarks
 from evaluation.metrics import interval_coverage
 from evaluation.splitters import rolling_origin_temporal_splits
+from ml.config import ROOT_DIR, get_airshed_config
 from ml.stage4_surrogate.pmf_surrogate import (
     SURROGATE_FEATURES,
     PerSectorSurrogate,
     _fit_surrogate_models,
 )
-from ml.stage5_explainability.uncertainty import ConformalIntervalCalibrator
+from ml.stage5_explainability.uncertainty import (
+    ConformalIntervalCalibrator,
+    validate_stage5_coverage_and_shap,
+)
 
 logger = logging.getLogger(__name__)
 
-ROOT_DIR = Path(__file__).resolve().parents[1]
-PROCESSED_DIR = ROOT_DIR / "data" / "processed"
-ARTIFACTS_DIR = ROOT_DIR / "artifacts"
+PROCESSED_DIR = ROOT_DIR / "data" / "processed" / "hyderabad"
+ARTIFACTS_DIR = ROOT_DIR / "artifacts" / "hyderabad"
 
 
-def _compute_calibration_curve(levels: tuple[float, ...] = (0.50, 0.70, 0.80, 0.90, 0.95)) -> dict[str, list[float]]:
+def _compute_calibration_curve(
+    levels: tuple[float, ...] = (0.50, 0.70, 0.80, 0.90, 0.95),
+    city: str | None = None,
+) -> dict[str, list[float]]:
     """Compute out-of-sample conformal calibration curve on the final seasonal test fold."""
-    panel = pd.read_parquet(PROCESSED_DIR / "stage4_surrogate_panel.parquet")
+    cfg = get_airshed_config(city)
+    panel = pd.read_parquet(cfg.processed_dir / "stage4_surrogate_panel.parquet")
     panel["timestamp_utc"] = pd.to_datetime(panel["timestamp_utc"], utc=True)
     panel = panel.sort_values(["timestamp_utc", "station_id"]).reset_index(drop=True)
-    surr = PerSectorSurrogate.load(ARTIFACTS_DIR / "stage4_surrogate.joblib")
+    surr = PerSectorSurrogate.load(cfg.artifacts_dir / "stage4_surrogate.joblib")
 
     splits = list(rolling_origin_temporal_splits(panel["timestamp_utc"], n_splits=3, test_days=120, embargo_hours=48))
     tr_mask, te_mask, _ = splits[-1]
@@ -65,10 +72,13 @@ def _compute_calibration_curve(levels: tuple[float, ...] = (0.50, 0.70, 0.80, 0.
 def generate_diagnostic_plots(
     ablation_summary: dict[str, object],
     cal_curve: dict[str, list[float]],
-    out_path: Path = ARTIFACTS_DIR / "chang_hanna_diagnostics.png",
+    out_path: Path | None = None,
+    city: str | None = None,
 ) -> Path:
     """Plot 2x2 Chang & Hanna suite: Ablation FAC2/RMSE, Parity FAC2, Taylor-like Stats, Calibration."""
-    ab_df = pd.read_parquet(PROCESSED_DIR / "ablation_predictions.parquet")
+    cfg = get_airshed_config(city)
+    target_out = out_path or (cfg.artifacts_dir / "chang_hanna_diagnostics.png")
+    ab_df = pd.read_parquet(cfg.processed_dir / "ablation_predictions.parquet")
     overall: dict[str, dict[str, float]] = ablation_summary["overall"]  # type: ignore[assignment]
 
     fig, axes = plt.subplots(2, 2, figsize=(13, 10), dpi=150)
@@ -142,24 +152,38 @@ def generate_diagnostic_plots(
     ax4.legend(loc="lower right", fontsize=8)
 
     fig.tight_layout()
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out_path, bbox_inches="tight")
+    target_out.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(target_out, bbox_inches="tight")
     plt.close(fig)
-    return out_path
+    return target_out
 
 
-def generate_benchmark_report() -> dict[str, object]:
+def generate_benchmark_report(city: str | None = None) -> dict[str, object]:
     """Assemble full Stages 1-5 + Week 6 ablation report JSON and diagnostic plots."""
-    stage1_ckpt = torch.load(ARTIFACTS_DIR / "stage1_dae.pt", map_location="cpu", weights_only=False)
-    stage3_npz = np.load(ARTIFACTS_DIR / "stage3_params.npz")
-    stage4_metrics = json.loads((ARTIFACTS_DIR / "stage4_metrics.json").read_text(encoding="utf-8"))
-    stage5_metrics = json.loads((ARTIFACTS_DIR / "stage5_metrics.json").read_text(encoding="utf-8"))
+    cfg = get_airshed_config(city)
+    proc_dir = cfg.processed_dir
+    art_dir = cfg.artifacts_dir
+    art_dir.mkdir(parents=True, exist_ok=True)
 
-    ablation_summary = run_ablation_benchmarks()
-    cal_curve = _compute_calibration_curve()
-    plot_path = generate_diagnostic_plots(ablation_summary, cal_curve)
+    stage1_ckpt = torch.load(art_dir / "stage1_dae.pt", map_location="cpu", weights_only=False)
+    stage3_npz = np.load(art_dir / "stage3_params.npz")
+    stage4_metrics = json.loads((art_dir / "stage4_metrics.json").read_text(encoding="utf-8"))
+
+    stage5_path = art_dir / "stage5_metrics.json"
+    if stage5_path.exists():
+        stage5_metrics = json.loads(stage5_path.read_text(encoding="utf-8"))
+    else:
+        panel = pd.read_parquet(proc_dir / "stage4_surrogate_panel.parquet")
+        surr = PerSectorSurrogate.load(art_dir / "stage4_surrogate.joblib")
+        stage5_metrics = validate_stage5_coverage_and_shap(panel, surr)
+        stage5_path.write_text(json.dumps(stage5_metrics, indent=2), encoding="utf-8")
+
+    ablation_summary = run_ablation_benchmarks(city=cfg.city_name)
+    cal_curve = _compute_calibration_curve(city=cfg.city_name)
+    plot_path = generate_diagnostic_plots(ablation_summary, cal_curve, city=cfg.city_name)
 
     report = {
+        "city": cfg.city_name,
         "stage1_denoiser": stage1_ckpt["metrics"],
         "stage3_physics_bayes": {
             "kernel_calibration": float(stage3_npz["kernel_calibration"]),
@@ -170,14 +194,19 @@ def generate_benchmark_report() -> dict[str, object]:
         "ablations": ablation_summary,
         "diagnostics_plot": str(plot_path),
     }
-    report_path = ARTIFACTS_DIR / "benchmark_report.json"
+    report_path = art_dir / "benchmark_report.json"
     report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     logger.info("Saved full benchmark report -> %s and plot -> %s", report_path, plot_path)
     return report
 
 
 if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--city", default=None)
+    args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    out = generate_benchmark_report()
+    out = generate_benchmark_report(city=args.city)
     print("Ablation gain (pp FAC2):", out["ablations"]["full_vs_naive_osm_fac2_gain_pp"])
     print("Ablation RMSE drop (%):", out["ablations"]["full_vs_naive_osm_rmse_drop_pct"])

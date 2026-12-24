@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -16,10 +15,6 @@ from ml.ingestion.spatial_index import AirshedSpatialIndex, latlon_to_local_km
 from ml.stage2_background.back_trajectory import CWTGrid, build_trajectory_features
 
 logger = logging.getLogger(__name__)
-
-ROOT_DIR = Path(__file__).resolve().parents[2]
-PROCESSED_DIR = ROOT_DIR / "data" / "processed"
-ARTIFACTS_DIR = ROOT_DIR / "artifacts"
 
 SENSOR_COLS = {
     "PM10 (µg/m³)": "pm10",
@@ -215,9 +210,9 @@ def _compute_upwind_3km_exposure(
 def train_and_evaluate_stage2(city: str | None = None) -> dict[str, object]:
     """Train Stage 2 CWT + XGBoost regional/local split and evaluate across seasonal CV folds."""
     cfg = get_airshed_config(city)
-    panel = pd.read_parquet(PROCESSED_DIR / "cleaned_stations.parquet")
-    grid_df = pd.read_parquet(PROCESSED_DIR / "airshed_grid.parquet")
-    pts_path = PROCESSED_DIR / "point_sources.parquet"
+    panel = pd.read_parquet(cfg.processed_dir / "cleaned_stations.parquet")
+    grid_df = pd.read_parquet(cfg.processed_dir / "airshed_grid.parquet")
+    pts_path = cfg.processed_dir / "point_sources.parquet"
     pts_df = pd.read_parquet(pts_path) if pts_path.exists() else None
 
     panel["timestamp_utc"] = pd.to_datetime(panel["timestamp_utc"], utc=True)
@@ -263,12 +258,23 @@ def train_and_evaluate_stage2(city: str | None = None) -> dict[str, object]:
     hourly_base = hourly_meteo.merge(traj_df, on="timestamp_utc", how="inner")
     hourly_base = _add_synoptic_and_calendar_features(hourly_base)
 
-    # Causal rolling 3h 15th-percentile regional background target
+    # Causal rolling 3h 15th-percentile regional background target (blended with outer-ring rural stations when available)
     piv_clean = (
         panel.pivot(index="timestamp_utc", columns="station_id", values="pm2_5_cleaned")
         .reindex(hourly_base["timestamp_utc"])
     )
-    c_reg_obs = piv_clean.quantile(0.15, axis=1).rolling(3, min_periods=1).median().to_numpy(dtype=np.float64)
+    q15_series = piv_clean.quantile(0.15, axis=1)
+    if "is_outer_ring" in panel.columns and panel["is_outer_ring"].any():
+        outer_piv = (
+            panel[panel["is_outer_ring"]]
+            .pivot(index="timestamp_utc", columns="station_id", values="pm2_5_cleaned")
+            .reindex(hourly_base["timestamp_utc"])
+        )
+        outer_med = outer_piv.median(axis=1).fillna(q15_series)
+        c_reg_raw = 0.65 * q15_series + 0.35 * outer_med
+    else:
+        c_reg_raw = q15_series
+    c_reg_obs = c_reg_raw.rolling(3, min_periods=1).median().to_numpy(dtype=np.float64)
     s_reg = pd.Series(c_reg_obs)
     hourly_base["c_regional_obs"] = c_reg_obs
     hourly_base["reg_lag24"] = s_reg.shift(24).bfill().to_numpy()
@@ -399,12 +405,12 @@ def train_and_evaluate_stage2(city: str | None = None) -> dict[str, object]:
     p_full["delta_local_pred"] = np.expm1(np.maximum(prod_loc.predict(p_full[LOCAL_COLS]), 0.0))
     p_full["pm2_5_stage2_pred"] = p_full["c_regional_pred"] + p_full["delta_local_pred"]
 
-    ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
-    PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
-    reg_model_path = ARTIFACTS_DIR / "stage2_regional_xgb.ubj"
-    loc_model_path = ARTIFACTS_DIR / "stage2_local_xgb.ubj"
-    cwt_path = ARTIFACTS_DIR / "stage2_cwt_grid.npz"
-    out_parquet = PROCESSED_DIR / "stage2_decomposed.parquet"
+    cfg.artifacts_dir.mkdir(parents=True, exist_ok=True)
+    cfg.processed_dir.mkdir(parents=True, exist_ok=True)
+    reg_model_path = cfg.artifacts_dir / "stage2_regional_xgb.ubj"
+    loc_model_path = cfg.artifacts_dir / "stage2_local_xgb.ubj"
+    cwt_path = cfg.artifacts_dir / "stage2_cwt_grid.npz"
+    out_parquet = cfg.processed_dir / "stage2_decomposed.parquet"
 
     prod_reg.save_model(reg_model_path)
     prod_loc.save_model(loc_model_path)
@@ -432,6 +438,11 @@ def train_and_evaluate_stage2(city: str | None = None) -> dict[str, object]:
 
 
 if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--city", default=None)
+    args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    summary = train_and_evaluate_stage2()
+    summary = train_and_evaluate_stage2(city=args.city)
     print("Stage 2 CV summary:", summary)

@@ -14,16 +14,13 @@ import pandas as pd
 
 from evaluation.metrics import chang_hanna_summary
 from evaluation.splitters import rolling_origin_temporal_splits
-from ml.config import get_airshed_config
+from ml.config import ROOT_DIR, get_airshed_config
 from ml.ingestion.load_priors import SECTORS
 from ml.stage3_physics_bayes.dispersion_kernel import VectorizedDispersionModel
 
 logger = logging.getLogger(__name__)
 
-ROOT_DIR = Path(__file__).resolve().parents[2]
 RAW_DIR = ROOT_DIR / "data" / "raw"
-PROCESSED_DIR = ROOT_DIR / "data" / "processed"
-ARTIFACTS_DIR = ROOT_DIR / "artifacts"
 
 # Canonical 8 policy/Sankey source groups aligned with UrbanEmissions APnA WRF-CAMx categories
 POLICY_GROUPS: tuple[str, ...] = (
@@ -238,10 +235,10 @@ def _fit_surrogate_models(df_train: pd.DataFrame, feature_cols: list[str]) -> di
 def train_and_evaluate_stage4(city: str | None = None) -> dict[str, object]:
     """Train per-sector surrogates and validate R^2 >= 0.90, IOA >= 0.92, NMSE < 0.15."""
     cfg = get_airshed_config(city)
-    s2 = pd.read_parquet(PROCESSED_DIR / "stage2_decomposed.parquet")
+    s2 = pd.read_parquet(cfg.processed_dir / "stage2_decomposed.parquet")
     s2["timestamp_utc"] = pd.to_datetime(s2["timestamp_utc"], utc=True)
 
-    stage3_npz = np.load(ARTIFACTS_DIR / "stage3_params.npz")
+    stage3_npz = np.load(cfg.artifacts_dir / "stage3_params.npz")
     calib = float(stage3_npz["kernel_calibration"])
     dispersion = VectorizedDispersionModel.from_processed_dir(city=cfg.city_name, kernel_calibration=calib)
     camx_shares = load_camx_baseline_shares(city=cfg.city_name)
@@ -279,14 +276,14 @@ def train_and_evaluate_stage4(city: str | None = None) -> dict[str, object]:
     # Fit production surrogate on full CTM-calibrated dataset
     prod_models = _fit_surrogate_models(dataset, SURROGATE_FEATURES)
     prod_surrogate = PerSectorSurrogate(prod_models, SURROGATE_FEATURES, group_scales, camx_shares)
-    surrogate_path = ARTIFACTS_DIR / "stage4_surrogate.joblib"
+    cfg.artifacts_dir.mkdir(parents=True, exist_ok=True)
+    cfg.processed_dir.mkdir(parents=True, exist_ok=True)
+    surrogate_path = cfg.artifacts_dir / "stage4_surrogate.joblib"
     prod_surrogate.save(surrogate_path)
 
-    # Save calibration dataset slice for Stage 5 uncertainty + SHAP benchmarking
-    eval_slice_path = PROCESSED_DIR / "stage4_surrogate_panel.parquet"
+    eval_slice_path = cfg.processed_dir / "stage4_surrogate_panel.parquet"
     dataset.to_parquet(eval_slice_path, index=False)
 
-    # Single-query latency benchmark
     sample_row = dataset.iloc[-1]
     latencies = [prod_surrogate.predict_single(sample_row)[1] for _ in range(30)]
 
@@ -301,10 +298,15 @@ def train_and_evaluate_stage4(city: str | None = None) -> dict[str, object]:
         "per_sector_cv_mean": per_sector_summary,
         "median_latency_ms": float(np.median(latencies)),
     }
-    (ARTIFACTS_DIR / "stage4_metrics.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    (cfg.artifacts_dir / "stage4_metrics.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return summary
 
 
 if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--city", default=None)
+    args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    print(json.dumps(train_and_evaluate_stage4(), indent=2))
+    print(json.dumps(train_and_evaluate_stage4(city=args.city), indent=2))

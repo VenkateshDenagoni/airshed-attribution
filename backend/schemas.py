@@ -74,6 +74,7 @@ class AttributionResponse(BaseModel):
 class SimulateRequest(BaseModel):
     lat: float
     lon: float
+    city: str | None = None
     timestamp_utc: str | None = None
     multipliers: dict[str, float] = Field(default_factory=dict)
 
@@ -108,8 +109,25 @@ class HealthResponse(BaseModel):
     station_count: int
     repaired_fraction: float
     data_freshness_utc: str
+    configured_cities: list[str]
+    trained_cities: list[str]
+    available_timestamps: list[str]
+    live_cache_enabled: bool = True
     artifacts_loaded: dict[str, bool]
     grid_heatmap: list[dict[str, float]]
+    stations: list[dict[str, Any]]
+    point_sources: list[dict[str, Any]]
+    firms_fires: list[dict[str, Any]]
+
+
+class IndiaOverviewResponse(BaseModel):
+    status: str
+    api_key_required: bool
+    source_note: str
+    total_stations: int
+    total_cities: int
+    data_freshness_utc: str | None = None
+    cities: list[dict[str, Any]]
     stations: list[dict[str, Any]]
     point_sources: list[dict[str, Any]]
     firms_fires: list[dict[str, Any]]

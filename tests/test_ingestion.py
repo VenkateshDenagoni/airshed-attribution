@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ml.config import get_airshed_config
 from ml.ingestion.fetch_live import SQLiteTTLCache, _parse_cpcb_timestamp_utc
 from ml.ingestion.load_priors import SECTORS, load_urbanemissions_grid
 from ml.ingestion.spatial_index import CITY_BBOX, AirshedSpatialIndex, latlon_to_local_km
@@ -31,10 +32,11 @@ def test_cpcb_timestamp_ist_to_utc() -> None:
 
 
 def test_urbanemissions_grid_schema_and_mass_conservation() -> None:
-    grid_path = Path("data/raw/urbanemissions/2018")
+    cfg = get_airshed_config("Hyderabad")
+    grid_path = cfg.raw_ue_dir(2018)
     if not grid_path.exists():
         return
-    df = load_urbanemissions_grid(year=2018, ue_dir=grid_path)
+    df = load_urbanemissions_grid(year=2018, ue_dir=grid_path, city="Hyderabad")
     assert len(df) == 3600 * len(SECTORS)
     assert int(df.isna().sum().sum()) == 0
     assert df["midlong"].between(CITY_BBOX.min_lon, CITY_BBOX.max_lon).all()
@@ -46,3 +48,9 @@ def test_urbanemissions_grid_schema_and_mass_conservation() -> None:
     snapped = idx.nearest_cell(17.45595, 78.43322)
     assert snapped["distance_km"] < 1.0
     assert isinstance(snapped["grid_id"], str)
+
+    if cfg.raw_ue_dir(2030).exists():
+        df_2026 = load_urbanemissions_grid(year=2026, city="Hyderabad")
+        assert len(df_2026) == 3600 * len(SECTORS)
+        assert (df_2026["year"] == 2026).all()
+        assert df_2026["pm2_5_tpy"].sum() >= df["pm2_5_tpy"].sum()

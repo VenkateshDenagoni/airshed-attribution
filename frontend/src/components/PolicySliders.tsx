@@ -92,16 +92,16 @@ export function PolicySliders({
 
       {simulation && (
         <div className="delta-banner">
-          <span>
+          <span className="delta-pill">
             Baseline: <strong>{simulation.baseline_pm25.toFixed(1)} µg/m³</strong> (AQI{" "}
             {simulation.baseline_aqi} · {simulation.baseline_category})
           </span>
-          <span>→</span>
-          <span>
-            Simulated: <strong>{simulation.simulated_pm25.toFixed(1)} µg/m³</strong> (AQI{" "}
+          <span className="delta-pill">
+            <span className="delta-arrow">→</span> Simulated:{" "}
+            <strong>{simulation.simulated_pm25.toFixed(1)} µg/m³</strong> (AQI{" "}
             {simulation.simulated_aqi} · {simulation.simulated_category})
           </span>
-          <span className={simulation.delta_pm25 <= 0 ? "delta-good" : "delta-bad"}>
+          <span className={`delta-pill ${simulation.delta_pm25 <= 0 ? "delta-good" : "delta-bad"}`}>
             {simulation.delta_pm25 >= 0 ? "+" : ""}
             {simulation.delta_pm25.toFixed(1)} µg/m³ ({simulation.delta_pct >= 0 ? "+" : ""}
             {simulation.delta_pct.toFixed(1)}%, AQI {simulation.delta_aqi >= 0 ? "+" : ""}

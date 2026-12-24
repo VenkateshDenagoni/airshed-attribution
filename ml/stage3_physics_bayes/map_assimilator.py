@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -14,6 +13,7 @@ from scipy.optimize import minimize
 
 from evaluation.metrics import chang_hanna_summary, r2_score_safe
 from evaluation.splitters import leave_one_station_out_splits
+from ml.config import get_airshed_config
 from ml.ingestion.load_priors import SECTORS
 from ml.stage3_physics_bayes.dispersion_kernel import (
     VectorizedDispersionModel,
@@ -21,10 +21,6 @@ from ml.stage3_physics_bayes.dispersion_kernel import (
 )
 
 logger = logging.getLogger(__name__)
-
-ROOT_DIR = Path(__file__).resolve().parents[2]
-PROCESSED_DIR = ROOT_DIR / "data" / "processed"
-ARTIFACTS_DIR = ROOT_DIR / "artifacts"
 
 
 @dataclass
@@ -76,6 +72,8 @@ class BayesianMAPAssimilator:
         y_tot_obs: np.ndarray,
         c_reg_prior: np.ndarray | float,
         prior_std_override: float | None = None,
+        no2_mean: float | None = None,
+        so2_mean: float | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Solve regularized L-BFGS-B MAP for ``alpha = [alpha_1..alpha_12, alpha_reg]``."""
         n_obs, n_sec = D_stations.shape
@@ -101,6 +99,15 @@ class BayesianMAPAssimilator:
         inv_var_obs = 1.0 / (self.sigma_obs**2)
         inv_var_prior = 1.0 / (prior_stds**2)
         alpha0 = np.ones(n_sec + 1, dtype=np.float64)
+
+        # Multi-species chemical tracer soft-priors: NO2 informs road/transport, SO2 informs industry
+        if no2_mean is not None and np.isfinite(no2_mean):
+            no2_scale = float(np.clip(no2_mean / 15.0, 0.7, 1.5))
+            alpha0[SECTORS.index("road")] = no2_scale
+        if so2_mean is not None and np.isfinite(so2_mean):
+            so2_scale = float(np.clip(so2_mean / 8.5, 0.7, 1.5))
+            alpha0[SECTORS.index("indlight")] = so2_scale
+            alpha0[SECTORS.index("indheavy")] = so2_scale
 
         def neg_log_post_and_grad(alpha: np.ndarray) -> tuple[float, np.ndarray]:
             resid = A @ alpha - y
@@ -160,8 +167,20 @@ class BayesianMAPAssimilator:
         D_stack = np.vstack(d_blocks)
         y_stack = np.concatenate(y_blocks)
         reg_stack = np.concatenate(reg_blocks)
+        no2_mean = (
+            float(pd.to_numeric(window_station_records["no2"], errors="coerce").median())
+            if "no2" in window_station_records.columns
+            else None
+        )
+        so2_mean = (
+            float(pd.to_numeric(window_station_records["so2"], errors="coerce").median())
+            if "so2" in window_station_records.columns
+            else None
+        )
 
-        alpha_map, cov_alpha = self.solve_map(D_stack, y_stack, reg_stack)
+        alpha_map, cov_alpha = self.solve_map(
+            D_stack, y_stack, reg_stack, no2_mean=no2_mean, so2_mean=so2_mean
+        )
         alpha_loc = alpha_map[:-1]
         alpha_reg = float(alpha_map[-1])
 
@@ -383,14 +402,15 @@ def calibrate_kernel_scale(s2: pd.DataFrame, base_dispersion: VectorizedDispersi
     return float(base_dispersion.kernel_calibration * (np.mean(o) / max(np.mean(p), 1e-6)))
 
 
-def run_stage3_validation() -> dict[str, float]:
+def run_stage3_validation(city: str | None = None) -> dict[str, float]:
     """Run calibration + Synthetic Twin + Mass Conservation + LOSO + Latency validation."""
-    s2 = pd.read_parquet(PROCESSED_DIR / "stage2_decomposed.parquet")
+    cfg = get_airshed_config(city)
+    s2 = pd.read_parquet(cfg.processed_dir / "stage2_decomposed.parquet")
     s2["timestamp_utc"] = pd.to_datetime(s2["timestamp_utc"], utc=True)
 
-    base_disp = VectorizedDispersionModel.from_processed_dir(kernel_calibration=1.0)
+    base_disp = VectorizedDispersionModel.from_processed_dir(city=cfg.city_name, kernel_calibration=1.0)
     calib = calibrate_kernel_scale(s2, base_disp, n_hours=100)
-    dispersion = VectorizedDispersionModel.from_processed_dir(kernel_calibration=calib)
+    dispersion = VectorizedDispersionModel.from_processed_dir(city=cfg.city_name, kernel_calibration=calib)
     logger.info("Calibrated global dispersion kernel_calibration=%.4f", calib)
 
     twin = run_synthetic_twin_test(s2, dispersion)
@@ -406,8 +426,8 @@ def run_stage3_validation() -> dict[str, float]:
     rng = np.random.default_rng(99)
     latencies = []
     for _ in range(20):
-        qlat = float(rng.uniform(17.25, 17.65))
-        qlon = float(rng.uniform(78.25, 78.65))
+        qlat = float(rng.uniform(cfg.city_bbox.min_lat + 0.05, cfg.city_bbox.max_lat - 0.05))
+        qlon = float(rng.uniform(cfg.city_bbox.min_lon + 0.05, cfg.city_bbox.max_lon - 0.05))
         res = assimilator.attribute_point(
             lat=qlat,
             lon=qlon,
@@ -415,15 +435,15 @@ def run_stage3_validation() -> dict[str, float]:
             query_u_ms=float(last_row["u_wind"]),
             query_v_ms=float(last_row["v_wind"]),
             query_pblh_m=float(last_row["pblh_filled"]),
-            query_timestamp_utc=pd.Timestamp(ts_all[-1]),
+            query_timestamp_utc=pd.Timestamp(win_ts[-1]),
             query_c_regional_prior=float(last_row["c_regional_pred"]),
         )
         latencies.append(res.latency_ms)
 
     # Save Stage 3 calibrated parameters cleanly for Stage 4/5 and FastAPI startup
-    ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+    cfg.artifacts_dir.mkdir(parents=True, exist_ok=True)
     np.savez(
-        ARTIFACTS_DIR / "stage3_params.npz",
+        cfg.artifacts_dir / "stage3_params.npz",
         kernel_calibration=calib,
         sigma_obs=assimilator.sigma_obs,
         sector_prior_std=assimilator.sector_prior_std,
@@ -442,6 +462,11 @@ def run_stage3_validation() -> dict[str, float]:
 
 
 if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--city", default=None)
+    args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    out = run_stage3_validation()
+    out = run_stage3_validation(city=args.city)
     print(out)

@@ -6,6 +6,7 @@ import json
 import logging
 from pathlib import Path
 
+import lightgbm as lgb
 import numpy as np
 import pandas as pd
 import torch
@@ -14,16 +15,13 @@ from torch.utils.data import DataLoader, TensorDataset
 
 from evaluation.metrics import rmse, spike_f1
 from evaluation.splitters import rolling_origin_temporal_splits
-from ml.config import get_airshed_config
-from ml.ingestion.spatial_index import latlon_to_local_km
+from ml.config import ROOT_DIR, get_airshed_config
+from ml.ingestion.spatial_index import bbox_mask, latlon_to_local_km
 from ml.stage1_denoiser.dae_model import SensorAttentionDAE, detect_physical_faults
 
 logger = logging.getLogger(__name__)
 
-ROOT_DIR = Path(__file__).resolve().parents[2]
 RAW_DIR = ROOT_DIR / "data" / "raw"
-PROCESSED_DIR = ROOT_DIR / "data" / "processed"
-ARTIFACTS_DIR = ROOT_DIR / "artifacts"
 
 WINDOW_OFFSETS = (-24, -12, -6, -4, -2, -1, 0, 1, 2, 4, 6, 12, 24)
 CENTER_IDX = 6
@@ -63,10 +61,34 @@ def build_aligned_panel(city: str | None = None) -> pd.DataFrame:
     meteo["timestamp_utc"] = pd.to_datetime(meteo["timestamp_utc"], utc=True)
 
     meteo = meteo.sort_values("timestamp_utc").copy()
-    meteo["hour_utc"] = meteo["timestamp_utc"].dt.hour
-    meteo["month"] = meteo["timestamp_utc"].dt.month
-    pblh_med = meteo.groupby(["month", "hour_utc"])["boundary_layer_height"].transform("median")
-    meteo["pblh_filled"] = meteo["boundary_layer_height"].fillna(pblh_med).fillna(600.0)
+    ts_m = meteo["timestamp_utc"]
+    meteo["hour_utc"] = ts_m.dt.hour
+    meteo["month"] = ts_m.dt.month
+    pblh_valid = meteo["boundary_layer_height"].notna()
+    if pblh_valid.sum() >= 500 and (~pblh_valid).any():
+        pblh_feats = pd.DataFrame(
+            {
+                "temperature_2m": meteo["temperature_2m"],
+                "relative_humidity_2m": meteo["relative_humidity_2m"],
+                "precipitation": meteo["precipitation"],
+                "surface_pressure": meteo["surface_pressure"],
+                "wind_speed_10m": meteo["wind_speed_10m"],
+                "hour_sin": np.sin(2.0 * np.pi * ts_m.dt.hour / 24.0),
+                "hour_cos": np.cos(2.0 * np.pi * ts_m.dt.hour / 24.0),
+                "doy_sin": np.sin(2.0 * np.pi * ts_m.dt.day_of_year / 365.25),
+                "doy_cos": np.cos(2.0 * np.pi * ts_m.dt.day_of_year / 365.25),
+            }
+        )
+        pblh_model = lgb.LGBMRegressor(
+            n_estimators=120, learning_rate=0.06, num_leaves=31, random_state=42, n_jobs=4, verbose=-1
+        )
+        pblh_model.fit(pblh_feats[pblh_valid], meteo.loc[pblh_valid, "boundary_layer_height"])
+        imputed_pblh = np.clip(pblh_model.predict(pblh_feats[~pblh_valid]), 40.0, 2600.0)
+        meteo["pblh_filled"] = meteo["boundary_layer_height"].copy()
+        meteo.loc[~pblh_valid, "pblh_filled"] = imputed_pblh
+    else:
+        pblh_med = meteo.groupby(["month", "hour_utc"])["boundary_layer_height"].transform("median")
+        meteo["pblh_filled"] = meteo["boundary_layer_height"].fillna(pblh_med).fillna(600.0)
 
     merged = cpcb.merge(meteo, on="timestamp_utc", how="inner")
     merged = merged.rename(columns={"Station ID": "station_id", "Station Name": "station_name"})
@@ -74,10 +96,12 @@ def build_aligned_panel(city: str | None = None) -> pd.DataFrame:
         merged = merged.merge(coords, on="station_id", how="left")
     merged["latitude"] = merged["latitude"].fillna(cfg.center_lat)
     merged["longitude"] = merged["longitude"].fillna(cfg.center_lon)
+    merged["is_outer_ring"] = ~bbox_mask(cfg.city_bbox, merged, lon_col="longitude", lat_col="latitude")
 
     merged = merged.sort_values(["timestamp_utc", "station_id"]).reset_index(drop=True)
-    out_path = PROCESSED_DIR / "training_features.parquet"
-    PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
+    out_dir = cfg.processed_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / "training_features.parquet"
     merged.to_parquet(out_path, index=False)
     return merged
 
@@ -499,13 +523,13 @@ def train_and_evaluate_stage1(city: str | None = None, epochs: int = 12) -> dict
     ).reset_index()
 
     panel_out = panel.merge(cleaned_long, on=["timestamp_utc", "station_id"], how="left")
-    PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
-    ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+    cfg.processed_dir.mkdir(parents=True, exist_ok=True)
+    cfg.artifacts_dir.mkdir(parents=True, exist_ok=True)
 
-    cleaned_path = PROCESSED_DIR / "cleaned_stations.parquet"
+    cleaned_path = cfg.processed_dir / "cleaned_stations.parquet"
     panel_out.to_parquet(cleaned_path, index=False)
 
-    ckpt_path = ARTIFACTS_DIR / "stage1_dae.pt"
+    ckpt_path = cfg.artifacts_dir / "stage1_dae.pt"
     torch.save(
         {
             "state_dict": prod_model.state_dict(),
@@ -536,6 +560,12 @@ def train_and_evaluate_stage1(city: str | None = None, epochs: int = 12) -> dict
 
 
 if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--city", default=None)
+    parser.add_argument("--epochs", type=int, default=12)
+    args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    res = train_and_evaluate_stage1()
+    res = train_and_evaluate_stage1(city=args.city, epochs=args.epochs)
     print(res)

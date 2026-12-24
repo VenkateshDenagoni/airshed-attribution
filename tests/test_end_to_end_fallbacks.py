@@ -54,6 +54,25 @@ def test_scenario_zero_mitigation_returns_zero_aqi() -> None:
     assert res.simulated_category == "Good"
 
 
+def test_chemical_tracer_priors_shift_road_and_industry() -> None:
+    grid_df = pd.DataFrame(
+        [
+            {"grid_id": "1_1", "ix": 1, "iy": 1, "midlong": 78.42, "midlat": 17.45, "sector": "road", "pm2_5_ug_s": 5e6},
+            {"grid_id": "2_1", "ix": 2, "iy": 1, "midlong": 78.47, "midlat": 17.45, "sector": "indheavy", "pm2_5_ug_s": 5e6},
+        ]
+    )
+    disp = VectorizedDispersionModel(grid_df, city="Hyderabad", kernel_calibration=1.0)
+    assimilator = BayesianMAPAssimilator(disp)
+    D_2 = disp.transfer_matrix([17.45, 17.46], [78.44, 78.46], u_ms=2.0, v_ms=0.5, pblh_m=450.0)
+    y_obs = np.array([30.0, 32.0])
+    c_reg = np.array([15.0, 15.0])
+
+    alpha_low, _ = assimilator.solve_map(D_2, y_obs, c_reg, no2_mean=8.0, so2_mean=4.0)
+    alpha_high, _ = assimilator.solve_map(D_2, y_obs, c_reg, no2_mean=30.0, so2_mean=20.0)
+    assert alpha_high[SECTORS.index("road")] > alpha_low[SECTORS.index("road")]
+    assert alpha_high[SECTORS.index("indheavy")] > alpha_low[SECTORS.index("indheavy")]
+
+
 def test_api_explicit_timestamp_and_edge_coordinate() -> None:
     with TestClient(app) as client:
         h = client.get("/api/health").json()

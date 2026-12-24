@@ -92,6 +92,10 @@ export interface HealthResponse {
   station_count: number;
   repaired_fraction: number;
   data_freshness_utc: string;
+  configured_cities: string[];
+  trained_cities: string[];
+  available_timestamps: string[];
+  live_cache_enabled: boolean;
   artifacts_loaded: Record<string, boolean>;
   grid_heatmap: Array<{ midlong: number; midlat: number; pm2_5_tpy: number }>;
   stations: Array<{
@@ -119,10 +123,69 @@ export interface HealthResponse {
   }>;
 }
 
+export interface IndiaStation {
+  station_id: string | null;
+  station_name: string | null;
+  city: string;
+  state: string | null;
+  latitude: number;
+  longitude: number;
+  pm2_5: number | null;
+  pm10: number | null;
+  no2: number | null;
+  so2: number | null;
+  aqi: number | null;
+  aqi_category: string;
+  timestamp_utc: string | null;
+}
+
+export interface IndiaCitySummary {
+  city: string;
+  slug: string;
+  center_lat: number;
+  center_lon: number;
+  trained: boolean;
+  api_key_required: boolean;
+  station_count: number;
+  mean_pm25: number | null;
+  max_pm25: number | null;
+  aqi: number | null;
+  aqi_category: string;
+}
+
+export interface IndiaOverviewResponse {
+  status: string;
+  api_key_required: boolean;
+  source_note: string;
+  total_stations: number;
+  total_cities: number;
+  data_freshness_utc: string | null;
+  cities: IndiaCitySummary[];
+  stations: IndiaStation[];
+  point_sources: Array<{
+    id: string | number;
+    name: string;
+    sector: string;
+    subsector: string;
+    longitude: number;
+    latitude: number;
+    emissions_tpy: number;
+  }>;
+  firms_fires: Array<{
+    latitude: number;
+    longitude: number;
+    frp: number;
+    acq_date: string;
+  }>;
+}
+
 const API_BASE = import.meta.env.VITE_API_BASE_URL ?? "";
 
-export async function fetchHealth(): Promise<HealthResponse> {
-  const res = await fetch(`${API_BASE}/api/health`);
+export async function fetchHealth(city?: string): Promise<HealthResponse> {
+  const params = new URLSearchParams();
+  if (city) params.set("city", city);
+  const qs = params.toString();
+  const res = await fetch(`${API_BASE}/api/health${qs ? `?${qs}` : ""}`);
   if (!res.ok) throw new Error(`/api/health failed (${res.status})`);
   return res.json();
 }
@@ -130,13 +193,19 @@ export async function fetchHealth(): Promise<HealthResponse> {
 export async function fetchAttribution(
   lat: number,
   lon: number,
-  timestamp?: string
+  options?: {
+    city?: string;
+    timestamp?: string;
+    mode?: "auto" | "live" | "historical";
+  }
 ): Promise<AttributionResponse> {
   const params = new URLSearchParams({
     lat: lat.toFixed(6),
     lon: lon.toFixed(6),
   });
-  if (timestamp) params.set("timestamp", timestamp);
+  if (options?.city) params.set("city", options.city);
+  if (options?.timestamp) params.set("timestamp", options.timestamp);
+  if (options?.mode) params.set("mode", options.mode);
   const res = await fetch(`${API_BASE}/api/attribute?${params.toString()}`);
   if (!res.ok) throw new Error(`/api/attribute failed (${res.status})`);
   return res.json();
@@ -146,13 +215,28 @@ export async function postSimulate(
   lat: number,
   lon: number,
   multipliers: Record<string, number>,
-  timestamp?: string
+  options?: {
+    city?: string;
+    timestamp?: string;
+  }
 ): Promise<SimulateResponse> {
   const res = await fetch(`${API_BASE}/api/simulate`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ lat, lon, timestamp_utc: timestamp ?? null, multipliers }),
+    body: JSON.stringify({
+      lat,
+      lon,
+      city: options?.city ?? null,
+      timestamp_utc: options?.timestamp ?? null,
+      multipliers,
+    }),
   });
   if (!res.ok) throw new Error(`/api/simulate failed (${res.status})`);
+  return res.json();
+}
+
+export async function fetchIndiaOverview(refresh = false): Promise<IndiaOverviewResponse> {
+  const res = await fetch(`${API_BASE}/api/india${refresh ? "?refresh=true" : ""}`);
+  if (!res.ok) throw new Error(`/api/india failed (${res.status})`);
   return res.json();
 }

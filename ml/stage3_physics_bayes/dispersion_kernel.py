@@ -14,9 +14,6 @@ from ml.ingestion.load_priors import SECTORS
 from ml.ingestion.spatial_index import METERS_PER_DEG_LAT, latlon_to_local_km
 from ml.stage3_physics_bayes.diurnal_profiles import get_sector_diurnal_factors
 
-ROOT_DIR = Path(__file__).resolve().parents[2]
-PROCESSED_DIR = ROOT_DIR / "data" / "processed"
-
 # Map Climate TRACE sector/subsector onto the 12 UrbanEmissions inventory sectors
 _CT_TO_UE_SECTOR: dict[str, str] = {
     "power": "indheavy",
@@ -123,13 +120,15 @@ class VectorizedDispersionModel:
     @classmethod
     def from_processed_dir(
         cls,
-        processed_dir: Path = PROCESSED_DIR,
+        processed_dir: Path | None = None,
         city: str | None = None,
         kernel_calibration: float = 0.42,
     ) -> VectorizedDispersionModel:
-        grid_df = pd.read_parquet(processed_dir / "airshed_grid.parquet")
-        pts_path = processed_dir / "point_sources.parquet"
-        firms_path = processed_dir / "firms_fires.parquet"
+        cfg = get_airshed_config(city)
+        base = processed_dir or cfg.processed_dir
+        grid_df = pd.read_parquet(base / "airshed_grid.parquet")
+        pts_path = base / "point_sources.parquet"
+        firms_path = base / "firms_fires.parquet"
         pts_df = pd.read_parquet(pts_path) if pts_path.exists() else None
         firms_df = pd.read_parquet(firms_path) if firms_path.exists() else None
         return cls(

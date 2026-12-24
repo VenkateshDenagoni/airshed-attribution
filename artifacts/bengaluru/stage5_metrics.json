@@ -1,0 +1,10 @@
+{
+  "mean_90ci_coverage": 0.8916343490304709,
+  "mean_90ci_half_width_ug": 2.8570120370457164,
+  "shap_median_latency_ms": 13.030500034801662,
+  "fold_coverages": [
+    0.8956,
+    0.9142,
+    0.865
+  ]
+}

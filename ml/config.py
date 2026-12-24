@@ -60,6 +60,17 @@ class AirshedConfig:
             f"ueinfo_{self.ue_slug}_2030emi_{self.ue_release}.rar"
         )
 
+    @property
+    def processed_dir(self) -> Path:
+        return ROOT_DIR / "data" / "processed" / self.ue_slug
+
+    @property
+    def artifacts_dir(self) -> Path:
+        return ROOT_DIR / "artifacts" / self.ue_slug
+
+    def raw_ue_dir(self, year: int) -> Path:
+        return ROOT_DIR / "data" / "raw" / "urbanemissions" / self.ue_slug / str(year)
+
 
 CITY_REGISTRY: dict[str, AirshedConfig] = {
     "hyderabad": AirshedConfig(
@@ -116,6 +127,33 @@ CITY_REGISTRY: dict[str, AirshedConfig] = {
         center_lon=88.36,
         city_bbox=BoundingBox(min_lon=88.05, min_lat=22.25, max_lon=88.70, max_lat=22.90),
     ),
+    "ahmedabad": AirshedConfig(
+        city_name="Ahmedabad",
+        ue_slug="ahmedabad",
+        cpcb_city_query="ahmedabad",
+        camx_city_name="Ahmedabad-Gandhi-Nagar",
+        center_lat=23.02,
+        center_lon=72.57,
+        city_bbox=BoundingBox(min_lon=72.25, min_lat=22.70, max_lon=72.90, max_lat=23.35),
+    ),
+    "jaipur": AirshedConfig(
+        city_name="Jaipur",
+        ue_slug="jaipur",
+        cpcb_city_query="jaipur",
+        camx_city_name="Jaipur",
+        center_lat=26.91,
+        center_lon=75.79,
+        city_bbox=BoundingBox(min_lon=75.45, min_lat=26.60, max_lon=76.15, max_lat=27.20),
+    ),
+    "lucknow": AirshedConfig(
+        city_name="Lucknow",
+        ue_slug="lucknow",
+        cpcb_city_query="lucknow",
+        camx_city_name="Lucknow",
+        center_lat=26.85,
+        center_lon=80.95,
+        city_bbox=BoundingBox(min_lon=80.60, min_lat=26.55, max_lon=81.30, max_lat=27.15),
+    ),
 }
 
 
@@ -126,3 +164,14 @@ def get_airshed_config(city: str | None = None) -> AirshedConfig:
         available = ", ".join(sorted(cfg.city_name for cfg in CITY_REGISTRY.values()))
         raise ValueError(f"Unknown airshed city '{key}'. Configured cities: {available}")
     return CITY_REGISTRY[key]
+
+
+def list_trained_cities() -> list[str]:
+    """Return city names that have prebuilt processed priors and Stage 4 surrogates."""
+    trained = []
+    for cfg in CITY_REGISTRY.values():
+        if (cfg.processed_dir / "airshed_grid.parquet").exists() and (
+            cfg.processed_dir / "stage2_decomposed.parquet"
+        ).exists():
+            trained.append(cfg.city_name)
+    return trained

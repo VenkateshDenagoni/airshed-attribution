@@ -24,15 +24,15 @@ frontend/.vite/
 # Data caches, heavy raw archives & generated binaries
 data/raw/**
 !data/raw/.gitkeep
-data/processed/*.parquet
-data/processed/*.png
-data/processed/*.html
+data/processed/**/*.parquet
+data/processed/**/*.png
+data/processed/**/*.html
 data/cache.sqlite*
-artifacts/*.pt
-artifacts/*.ubj
-artifacts/*.npz
-artifacts/*.pkl
-artifacts/*.joblib
+artifacts/**/*.pt
+artifacts/**/*.ubj
+artifacts/**/*.npz
+artifacts/**/*.pkl
+artifacts/**/*.joblib
 !artifacts/.gitkeep
 
 # OS / Editors

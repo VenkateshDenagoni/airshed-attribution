@@ -3,22 +3,21 @@
 from __future__ import annotations
 
 import logging
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 from evaluation.metrics import chang_hanna_summary
 from evaluation.splitters import leave_one_station_out_splits
+from ml.config import ROOT_DIR, get_airshed_config
 from ml.ingestion.spatial_index import latlon_to_local_km
 from ml.stage3_physics_bayes.dispersion_kernel import VectorizedDispersionModel
 from ml.stage3_physics_bayes.map_assimilator import BayesianMAPAssimilator
 
 logger = logging.getLogger(__name__)
 
-ROOT_DIR = Path(__file__).resolve().parents[1]
-PROCESSED_DIR = ROOT_DIR / "data" / "processed"
-ARTIFACTS_DIR = ROOT_DIR / "artifacts"
+PROCESSED_DIR = ROOT_DIR / "data" / "processed" / "hyderabad"
+ARTIFACTS_DIR = ROOT_DIR / "artifacts" / "hyderabad"
 
 
 def _classify_regime(df: pd.DataFrame) -> pd.Series:
@@ -85,13 +84,18 @@ def run_ablation_benchmarks(
     window_hours: int = 12,
     stride: int = 2,
     seed: int = 2026,
+    city: str | None = None,
 ) -> dict[str, object]:
     """Compare Naive OSM-only, Prior-only, and Full 5-Stage Fusion under LOSO CV."""
-    s2 = pd.read_parquet(PROCESSED_DIR / "stage2_decomposed.parquet")
+    cfg = get_airshed_config(city)
+    proc_dir = cfg.processed_dir
+    art_dir = cfg.artifacts_dir
+
+    s2 = pd.read_parquet(proc_dir / "stage2_decomposed.parquet")
     s2["timestamp_utc"] = pd.to_datetime(s2["timestamp_utc"], utc=True)
 
     # Merge raw pm2_5_raw from cleaned_stations if available for realistic unrepaired naive IDW comparison
-    cleaned_path = PROCESSED_DIR / "cleaned_stations.parquet"
+    cleaned_path = proc_dir / "cleaned_stations.parquet"
     if cleaned_path.exists():
         raw_df = pd.read_parquet(cleaned_path, columns=["timestamp_utc", "station_id", "pm2_5_raw"])
         raw_df["timestamp_utc"] = pd.to_datetime(raw_df["timestamp_utc"], utc=True)
@@ -99,9 +103,11 @@ def run_ablation_benchmarks(
 
     s2["regime"] = _classify_regime(s2)
 
-    s3_npz = np.load(ARTIFACTS_DIR / "stage3_params.npz")
+    s3_npz = np.load(art_dir / "stage3_params.npz")
     calib = float(s3_npz["kernel_calibration"])
-    dispersion = VectorizedDispersionModel.from_processed_dir(kernel_calibration=calib)
+    dispersion = VectorizedDispersionModel.from_processed_dir(
+        processed_dir=proc_dir, city=cfg.city_name, kernel_calibration=calib
+    )
     assimilator = BayesianMAPAssimilator(dispersion)
 
     # Sample balanced timestamps across regimes from held-out final year (last 8,500 hours)
@@ -212,10 +218,11 @@ def run_ablation_benchmarks(
         * 100.0
     )
 
-    PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
-    res_df.to_parquet(PROCESSED_DIR / "ablation_predictions.parquet", index=False)
+    proc_dir.mkdir(parents=True, exist_ok=True)
+    res_df.to_parquet(proc_dir / "ablation_predictions.parquet", index=False)
 
     return {
+        "city": cfg.city_name,
         "overall": overall,
         "by_regime": by_regime,
         "full_vs_naive_osm_fac2_gain_pp": round(float(fac2_gain_pts), 2),
@@ -225,8 +232,12 @@ def run_ablation_benchmarks(
 
 
 if __name__ == "__main__":
+    import argparse
     import json
 
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--city", default=None)
+    args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    out = run_ablation_benchmarks()
+    out = run_ablation_benchmarks(city=args.city)
     print(json.dumps(out, indent=2))

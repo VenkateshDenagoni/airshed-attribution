@@ -1,6 +1,11 @@
 import { useEffect, useRef } from "react";
-import * as echarts from "echarts";
+import * as echarts from "echarts/core";
+import { SankeyChart } from "echarts/charts";
+import { TooltipComponent } from "echarts/components";
+import { CanvasRenderer } from "echarts/renderers";
 import type { SankeyLink, SankeyNode } from "../api/client";
+
+echarts.use([SankeyChart, TooltipComponent, CanvasRenderer]);
 
 interface SankeyFlowProps {
   nodes: SankeyNode[];
@@ -13,20 +18,20 @@ const NODE_COLORS: Record<string, string> = {
   "Regional Drift": "#6366f1",
   Transport: "#f59e0b",
   Industry: "#ef4444",
-  "Dust & Construction": "#eab308",
-  "Open Waste Burning": "#ec4899",
+  "Dust & Const.": "#eab308",
+  "Waste Burning": "#ec4899",
   "DG Sets": "#a855f7",
-  "Residential Cooking/Heating": "#14b8a6",
+  Residential: "#14b8a6",
   "Brick Kilns": "#f97316",
-  "Primary Fine PM (FPRM)": "#38bdf8",
-  "Elemental Carbon (PEC/BC)": "#64748b",
-  "Organic Aerosol (POA)": "#22c55e",
-  "Secondary Regional Aerosols": "#818cf8",
+  "Primary Fine PM": "#38bdf8",
+  "Black Carbon (EC)": "#64748b",
+  "Organic PM (POA)": "#22c55e",
+  "Secondary Aerosols": "#818cf8",
 };
 
 export function SankeyFlow({ nodes, links, titleSuffix, onSelectLink }: SankeyFlowProps) {
   const chartRef = useRef<HTMLDivElement | null>(null);
-  const instanceRef = useRef<echarts.ECharts | null>(null);
+  const instanceRef = useRef<ReturnType<typeof echarts.init> | null>(null);
 
   useEffect(() => {
     if (!chartRef.current) return;
@@ -58,6 +63,7 @@ export function SankeyFlow({ nodes, links, titleSuffix, onSelectLink }: SankeyFl
       tooltip: {
         trigger: "item",
         triggerOn: "mousemove",
+        confine: true,
         backgroundColor: "#0f172a",
         borderColor: "#334155",
         textStyle: { color: "#e2e8f0", fontSize: 12 },
@@ -70,7 +76,7 @@ export function SankeyFlow({ nodes, links, titleSuffix, onSelectLink }: SankeyFl
               .map((d) => `<li>${d.explanation}</li>`)
               .join("");
             return `
-              <div style="max-width:300px">
+              <div style="max-width:290px;white-space:normal">
                 <strong>${lk.source} → ${lk.target}</strong><br/>
                 Flow: <b>${lk.value.toFixed(2)} µg/m³</b> (±${lk.plus_minus_pct.toFixed(1)}%)<br/>
                 90% CI: ${lk.ci_low_ug.toFixed(2)} – ${lk.ci_high_ug.toFixed(2)} µg/m³
@@ -88,17 +94,23 @@ export function SankeyFlow({ nodes, links, titleSuffix, onSelectLink }: SankeyFl
       series: [
         {
           type: "sankey",
-          left: "2%",
-          right: "20%",
-          top: "5%",
-          bottom: "5%",
+          left: 8,
+          right: 168,
+          top: 10,
+          bottom: 10,
+          nodeWidth: 14,
+          nodeGap: 14,
+          nodeAlign: "justify",
+          layoutIterations: 64,
           emphasis: { focus: "adjacency" },
-          nodeGap: 10,
           data: coloredNodes,
           links: links.map((l) => ({ ...l })),
           label: {
-            color: "#e2e8f0",
+            color: "#f1f5f9",
             fontSize: 11,
+            textBorderColor: "#0b1120",
+            textBorderWidth: 2.5,
+            overflow: "truncate",
             formatter: (param: { name: string }) => {
               const nd = nodes.find((x) => x.name === param.name);
               if (!nd) return param.name;
@@ -106,7 +118,7 @@ export function SankeyFlow({ nodes, links, titleSuffix, onSelectLink }: SankeyFl
               return `${param.name} (${nd.value.toFixed(1)}${band})`;
             },
           },
-          lineStyle: { color: "gradient", curveness: 0.5, opacity: 0.45 },
+          lineStyle: { color: "gradient", curveness: 0.45, opacity: 0.5 },
         },
       ],
     });
@@ -124,8 +136,8 @@ export function SankeyFlow({ nodes, links, titleSuffix, onSelectLink }: SankeyFl
   return (
     <div className="card">
       <div className="card-header">
-        <h2>Source → Species → Area AQI Sankey {titleSuffix ? `(${titleSuffix})` : ""}</h2>
-        <span className="badge">Hover links for TreeSHAP + 90% CI</span>
+        <h2>Source → Species → Receptor AQI {titleSuffix ? `(${titleSuffix})` : ""}</h2>
+        <span className="badge">TreeSHAP + 90% CI</span>
       </div>
       <div ref={chartRef} className="sankey-box" />
     </div>
