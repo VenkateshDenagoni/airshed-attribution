@@ -113,7 +113,19 @@ function sampleIndiaAqiRgba(pm25: number): [number, number, number, number] {
   ];
 }
 
-/** Clip HTML5 Canvas to India MultiPolygon rings cleanly in lon/lat box. */
+const DEG_TO_RAD = Math.PI / 180;
+const RAD_TO_DEG = 180 / Math.PI;
+
+function mercY(lat: number): number {
+  const clamped = Math.max(-85, Math.min(85, lat));
+  return Math.log(Math.tan(Math.PI / 4 + (clamped * DEG_TO_RAD) / 2));
+}
+
+function invMercY(y: number): number {
+  return (2 * Math.atan(Math.exp(y)) - Math.PI / 2) * RAD_TO_DEG;
+}
+
+/** Clip HTML5 Canvas to India MultiPolygon rings in exact Web Mercator (EPSG:3857) space. */
 function clipCanvasToIndia(
   ctx: CanvasRenderingContext2D,
   minLon: number,
@@ -127,14 +139,16 @@ function clipCanvasToIndia(
     .geometry;
   const polys = geom.coordinates;
   const spanLon = maxLon - minLon;
-  const spanLat = maxLat - minLat;
+  const yMin = mercY(minLat);
+  const yMax = mercY(maxLat);
+  const spanY = yMax - yMin;
 
   ctx.beginPath();
   for (const poly of polys) {
     for (const ring of poly) {
       ring.forEach(([lon, lat], idx) => {
         const px = ((lon - minLon) / spanLon) * w;
-        const py = ((maxLat - lat) / spanLat) * h;
+        const py = ((yMax - mercY(lat)) / spanY) * h;
         if (idx === 0) ctx.moveTo(px, py);
         else ctx.lineTo(px, py);
       });
@@ -144,7 +158,7 @@ function clipCanvasToIndia(
   ctx.clip();
 }
 
-/** Build continuous India PM2.5 heatmap fused from live CPCB + CAMS points, clipped strictly to India. */
+/** Build continuous India PM2.5 heatmap fused from live CPCB + CAMS points in EPSG:3857. */
 function buildNationalHeatmapOverlay(
   stations: IndiaStation[],
   camsPoints: Array<{ lat: number; lon: number; pm2_5: number; dust: number }>
@@ -158,8 +172,10 @@ function buildNationalHeatmapOverlay(
   const maxLat = 37.5;
   const minLon = 68.0;
   const maxLon = 97.5;
-  const W = 260;
-  const H = 260;
+  const W = 340;
+  const H = 340;
+  const yMin = mercY(minLat);
+  const yMax = mercY(maxLat);
 
   // First render unclipped pixel grid into temp canvas
   const rawCanvas = document.createElement("canvas");
@@ -175,9 +191,9 @@ function buildNationalHeatmapOverlay(
   const stVals = validSt.map((s) => Number(s.pm2_5_repaired ?? s.pm2_5 ?? 25));
 
   for (let py = 0; py < H; py++) {
-    const lat = maxLat - (py / (H - 1)) * (maxLat - minLat);
+    const lat = invMercY(yMax - ((py + 0.5) / H) * (yMax - yMin));
     for (let pxX = 0; pxX < W; pxX++) {
-      const lon = minLon + (pxX / (W - 1)) * (maxLon - minLon);
+      const lon = minLon + ((pxX + 0.5) / W) * (maxLon - minLon);
 
       let wStSum = 0;
       let vStSum = 0;
@@ -316,15 +332,28 @@ function buildSmoothedCityHeatmap(
     return 0.5 - 0.5 * Math.cos((Math.PI * Math.max(0, d)) / m);
   };
 
+  const dLat = (latSet[ny - 1] - latSet[0]) / (ny - 1);
+  const dLon = (lonSet[nx - 1] - lonSet[0]) / (nx - 1);
+  const minLatEdge = latSet[0] - dLat * 0.5;
+  const maxLatEdge = latSet[ny - 1] + dLat * 0.5;
+  const minLonEdge = lonSet[0] - dLon * 0.5;
+  const maxLonEdge = lonSet[nx - 1] + dLon * 0.5;
+  const yMinEdge = mercY(minLatEdge);
+  const yMaxEdge = mercY(maxLatEdge);
+  const latSpanGrid = Math.max(latSet[ny - 1] - latSet[0], 1e-6);
+  const lonSpanGrid = Math.max(lonSet[nx - 1] - lonSet[0], 1e-6);
+
   for (let py = 0; py < outH; py++) {
-    const vyFade = edgeFade(py / (outH - 1));
-    const gy = (1 - py / (outH - 1)) * (ny - 1);
+    const vyFade = edgeFade((py + 0.5) / outH);
+    const curLat = invMercY(yMaxEdge - ((py + 0.5) / outH) * (yMaxEdge - yMinEdge));
+    const gy = Math.max(0, Math.min(ny - 1, ((curLat - latSet[0]) / latSpanGrid) * (ny - 1)));
     const y0 = Math.floor(gy);
     const y1 = Math.min(ny - 1, y0 + 1);
     const fy = gy - y0;
 
     for (let pxX = 0; pxX < outW; pxX++) {
-      const gx = (pxX / (outW - 1)) * (nx - 1);
+      const curLon = minLonEdge + ((pxX + 0.5) / outW) * (maxLonEdge - minLonEdge);
+      const gx = Math.max(0, Math.min(nx - 1, ((curLon - lonSet[0]) / lonSpanGrid) * (nx - 1)));
       const x0 = Math.floor(gx);
       const x1 = Math.min(nx - 1, x0 + 1);
       const fx = gx - x0;
@@ -336,7 +365,7 @@ function buildSmoothedCityHeatmap(
         grid[y1 * nx + x1] * fx * fy;
 
       const [r, g, b, a] = sampleThermalRgba(interp / scaleNorm);
-      const fade = vyFade * edgeFade(pxX / (outW - 1));
+      const fade = vyFade * edgeFade((pxX + 0.5) / outW);
       const idx = (py * outW + pxX) * 4;
       px[idx] = r;
       px[idx + 1] = g;
@@ -346,13 +375,11 @@ function buildSmoothedCityHeatmap(
   }
   ctx.putImageData(imgData, 0, 0);
 
-  const dLat = (latSet[ny - 1] - latSet[0]) / (ny - 1);
-  const dLon = (lonSet[nx - 1] - lonSet[0]) / (nx - 1);
   return {
     url: canvas.toDataURL("image/png"),
     bounds: [
-      [latSet[0] - dLat * 0.5, lonSet[0] - dLon * 0.5],
-      [latSet[ny - 1] + dLat * 0.5, lonSet[nx - 1] + dLon * 0.5],
+      [minLatEdge, minLonEdge],
+      [maxLatEdge, maxLonEdge],
     ],
     maxTpy,
   };
