@@ -49,6 +49,7 @@ export interface UpwindCulprit {
 export interface AttributionResponse {
   city: string;
   resolution_tier?: "airshed_0.01deg" | "national_live_hybrid" | string;
+  driver_mode?: "tree_shap" | "cams_weather_heuristic" | string;
   hours_ago?: number;
   timestamp_utc: string;
   lat: number;
@@ -126,6 +127,12 @@ export interface HealthResponse {
     pm2_5_cleaned: number;
     c_regional_pred: number;
     status?: "live" | "repaired" | string;
+    pm10?: number | null;
+    no2?: number | null;
+    so2?: number | null;
+    co?: number | null;
+    ozone?: number | null;
+    nh3?: number | null;
   }>;
   point_sources: Array<{
     id: string | number;
@@ -158,6 +165,9 @@ export interface IndiaStation {
   pm10: number | null;
   no2: number | null;
   so2: number | null;
+  co?: number | null;
+  ozone?: number | null;
+  nh3?: number | null;
   aqi: number | null;
   aqi_category: string;
   timestamp_utc: string | null;

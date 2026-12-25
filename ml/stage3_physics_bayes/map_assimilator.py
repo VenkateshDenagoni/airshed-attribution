@@ -207,7 +207,14 @@ class BayesianMAPAssimilator:
             for sec, val in zip(self.dispersion.sectors, sector_ug)
         }
         reg_share = round(float(100.0 * reg_ug / denom), 3)
-        mass_residual_pct = abs(float(np.sum(sector_ug) + reg_ug - total_ug)) / denom * 100.0
+        y_fit_stack = D_stack @ alpha_loc + alpha_reg * reg_stack
+        valid_fit = np.isfinite(y_stack) & np.isfinite(y_fit_stack)
+        if np.any(valid_fit):
+            obs_mean = float(np.mean(y_stack[valid_fit]))
+            fit_mean = float(np.mean(y_fit_stack[valid_fit]))
+            mass_residual_pct = abs(fit_mean - obs_mean) / max(abs(obs_mean), 1e-6) * 100.0
+        else:
+            mass_residual_pct = 0.0
 
         plume_geo = build_upwind_plume_geojson(
             lat=lat,

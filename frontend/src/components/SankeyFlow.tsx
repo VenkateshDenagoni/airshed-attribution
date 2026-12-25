@@ -11,6 +11,7 @@ interface SankeyFlowProps {
   nodes: SankeyNode[];
   links: SankeyLink[];
   titleSuffix?: string;
+  driverMode?: string;
   onSelectLink: (link: SankeyLink) => void;
 }
 
@@ -30,7 +31,7 @@ const NODE_COLORS: Record<string, string> = {
   "Secondary Aerosols": "#818cf8",
 };
 
-export function SankeyFlow({ nodes, links, titleSuffix, onSelectLink }: SankeyFlowProps) {
+export function SankeyFlow({ nodes, links, titleSuffix, driverMode, onSelectLink }: SankeyFlowProps) {
   const chartRef = useRef<HTMLDivElement | null>(null);
   const instanceRef = useRef<ReturnType<typeof echarts.init> | null>(null);
 
@@ -141,7 +142,11 @@ export function SankeyFlow({ nodes, links, titleSuffix, onSelectLink }: SankeyFl
     <div className="card">
       <div className="card-header">
         <h2>Source → Species → Receptor AQI {titleSuffix ? `(${titleSuffix})` : ""}</h2>
-        <span className="badge">TreeSHAP + 90% CI</span>
+        <span className="badge">
+          {driverMode === "cams_weather_heuristic"
+            ? "CAMS + Meteo · 90% CI"
+            : "TreeSHAP + 90% CI"}
+        </span>
       </div>
       <div ref={chartRef} className="sankey-box" />
     </div>

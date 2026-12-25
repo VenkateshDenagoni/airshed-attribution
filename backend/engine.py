@@ -244,6 +244,17 @@ def _extract_upwind_culprits(
     return deduped
 
 
+def _opt_round(val: Any, ndigits: int = 1) -> float | None:
+    """Safely convert finite numeric values to rounded floats; return None for NaN/missing."""
+    if val is None:
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return round(num, ndigits) if np.isfinite(num) else None
+
+
 def _parse_local_cpcb_snapshot(snap_path: Path = CPCB_SNAPSHOT_PATH) -> list[dict[str, Any]]:
     """Parse bundled All-India CPCB snapshot JSON when live endpoint times out."""
     if not snap_path.exists():
@@ -448,6 +459,9 @@ class CityContext:
                 "longitude": float(r["longitude"]),
                 "pm2_5_cleaned": round(float(r["pm2_5_cleaned"]), 2),
                 "c_regional_pred": round(float(r["c_regional_pred"]), 2),
+                "pm10": _opt_round(r.get("pm10"), 1),
+                "no2": _opt_round(r.get("no2"), 1),
+                "so2": _opt_round(r.get("so2"), 1),
             }
             for _, r in latest_rows.iterrows()
         ]
@@ -1428,6 +1442,7 @@ class AirshedEngine:
         return {
             "city": ctx.cfg.city_name,
             "resolution_tier": "airshed_0.01deg",
+            "driver_mode": "tree_shap",
             "hours_ago": hours_ago,
             "timestamp_utc": target_ts.isoformat(),
             "lat": round(lat, 6),
@@ -1714,6 +1729,7 @@ class AirshedEngine:
         return {
             "city": location_label,
             "resolution_tier": "national_live_hybrid",
+            "driver_mode": "cams_weather_heuristic",
             "hours_ago": hours_ago,
             "timestamp_utc": target_ts.isoformat(),
             "lat": round(lat, 6),
@@ -2163,6 +2179,12 @@ class AirshedEngine:
                     if ctx.latest_stations
                     else 25.0,
                     "status": r["status"],
+                    "pm10": _opt_round(r.get("pm10"), 1),
+                    "no2": _opt_round(r.get("no2"), 1),
+                    "so2": _opt_round(r.get("so2"), 1),
+                    "co": _opt_round(r.get("co"), 2),
+                    "ozone": _opt_round(r.get("ozone"), 1),
+                    "nh3": _opt_round(r.get("nh3"), 1),
                 }
                 for r in cleaned_city
             ]
@@ -2291,9 +2313,12 @@ class AirshedEngine:
                     "pm2_5": round(float(pm_val), 1) if pm_val is not None else None,
                     "pm2_5_repaired": round(pm_rep, 1),
                     "status": s["status"],
-                    "pm10": round(float(s["pm10"]), 1) if s.get("pm10") is not None else None,
-                    "no2": round(float(s["no2"]), 1) if s.get("no2") is not None else None,
-                    "so2": round(float(s["so2"]), 1) if s.get("so2") is not None else None,
+                    "pm10": _opt_round(s.get("pm10"), 1),
+                    "no2": _opt_round(s.get("no2"), 1),
+                    "so2": _opt_round(s.get("so2"), 1),
+                    "co": _opt_round(s.get("co"), 2),
+                    "ozone": _opt_round(s.get("ozone"), 1),
+                    "nh3": _opt_round(s.get("nh3"), 1),
                     "aqi": aqi,
                     "aqi_category": aqi_cat,
                     "timestamp_utc": s.get("timestamp_utc"),

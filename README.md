@@ -1,93 +1,94 @@
-# Airshed Fusion (`airshed-attribution`)
+# India Airshed PM2.5 Source Attribution & Atmospheric Intelligence Engine
 
-Prior-anchored 5-stage hybrid ML/physics engine for **urban air-pollution source attribution, policy simulation, and explainability** across Indian cities — running locally on a laptop CPU with open datasets (**₹0 infrastructure cost · 0 API keys required**). Prebuilt and verified on **Hyderabad** and **Bengaluru** (`0.01° × 0.01°` airsheds), with an interactive **All-India Live Overview** (`~569+` CPCB monitoring stations across `~290` cities, Climate TRACE point sources, and NASA FIRMS VIIRS/MODIS fires).
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab.svg)](pyproject.toml)
+[![FastAPI](https://img.shields.io/badge/FastAPI-backend-009688.svg)](backend/main.py)
+[![React TypeScript](https://img.shields.io/badge/React%20%2B%20TypeScript-Vite-61dafb.svg)](frontend/package.json)
 
-- **Suggested GitHub name:** `airshed-attribution`
-- **Suggested GitHub description:** `Prior-anchored 5-stage hybrid ML/physics engine for urban air-pollution source attribution, policy simulation, and explainability (Hyderabad 0.01° pilot airshed, extensible to other cities).`
-- **Topics:** `air-quality`, `source-attribution`, `bayesian-inference`, `xgboost`, `pytorch`, `shap`, `fastapi`, `geospatial`, `environmental-ml`, `india`
-
----
-
-## 5-Stage Pipeline Architecture
-
-1. **Ingestion & Priors (`ml/ingestion/`, `ml/config.py`)**: Interpolates UrbanEmissions `0.01°` grids (`2018 -> 2030` to `2026`, 12 sectors, $\text{PM}_{2.5} = \text{FPRM} + \text{PEC} + \text{POA}$), fuses Climate TRACE India point sources and NASA FIRMS active fire detections, aligns CPCB city + outer-ring stations and Open-Meteo hourly/spatial meteorology, and caches live feeds in `data/cache.sqlite` (per-city isolation in `data/processed/{city}/` and `artifacts/{city}/`).
-2. **Stage 1 — Sensor Repair (`ml/stage1_denoiser/`)**: LightGBM boundary-layer height (`pblh_filled`) imputer + 3-layer spatiotemporal PyTorch Attention-DAE flagging flatlines/spikes and imputing multi-hour sensor outages (`data/processed/{city}/cleaned_stations.parquet`).
-3. **Stage 2 — Background Split (`ml/stage2_background/`)**: 48 h kinematic upwind back-trajectories + train-only CWT grid + XGBoost splitting regional drift (`C_regional`, anchored to city 15th percentile + upwind outer-ring stations) from local urban increment (`ΔC_local`).
-4. **Stage 3 — Core Attribution (`ml/stage3_physics_bayes/`)**: Vectorized NumPy Gaussian-advection dispersion kernel + normalized IST diurnal curves + `L-BFGS-B` Bayesian MAP solver with NO₂/SO₂ chemical tracer soft-priors and Laplace posterior covariance.
-5. **Stage 4 — Fast Surrogate (`ml/stage4_surrogate/`)**: Per-sector LightGBM surrogates calibrated to UrbanEmissions WRF-CAMx baselines (`APnA_50airsheds_PM25_Source_Apportionment_CAMxOutputs.csv`) + CPCB AQI mitigation simulator.
-6. **Stage 5 — Explainability (`ml/stage5_explainability/`)**: Cached `shap.TreeExplainer` combined top-3 plain-English drivers + Monte Carlo Laplace covariance propagation & split-conformal 90% credible intervals attached to Sankey edges.
-7. **Evaluation (`evaluation/`)**: Leak-free rolling-origin temporal CV (48 h embargo), Leave-One-Station-Out (LOSO) spatial CV, Chang & Hanna diagnostics, regime ablations, and parity/calibration plots.
-8. **Application (`backend/`, `frontend/`)**: FastAPI serving `/api/india`, `/api/attribute`, `/api/simulate`, and `/api/health` to a React/TypeScript UI featuring an **All-India Live Map ↔ City 0.01° Airshed** toggle (Leaflet Canvas + dark-styled OpenStreetMap tiles, 1 km heat layer, facility/station/fire pins, directional wind vector, upwind plume cone) and tree-shaken Apache ECharts 3-tier dynamic Sankey + TreeSHAP tooltips + Stage 3-anchored Policy Sliders.
+A **₹0-infrastructure, zero-API-key** local atmospheric ML and physics engine for real-time & historical PM2.5 source attribution, pollutant visualization, plume propagation tracking, and "what-if" policy mitigation simulation across India.
 
 ---
 
-## Verified Benchmark Results (Hyderabad Pilot, Laptop CPU)
+## Architecture: Two-Tier Resolution Across All of India
 
-| Stage / Check | Evaluation Protocol | Observed Result |
-| --- | --- | --- |
-| **Stage 1 Attention-DAE** | Rolling-origin (`2026-11-01..2026-12-16`, 15% multi-hour outages + spikes) | **81.5% RMSE drop** vs. linear interpolation (`7.16` vs. `38.76 µg/m³`), Spike **F1 = 0.982**, `29,778` params |
-| **Stage 2 Background Split** | 3 × 120-day seasonal rolling-origin folds (48 h embargo) | Regional **IOA = 0.882**, **FAC2 = 0.992**, **\|FB\| = 0.042**; Total **IOA = 0.879**, **FAC2 = 0.964** |
-| **Stage 3 Physics + MAP** | 40 Synthetic Twin scenarios + 14-station LOSO CV | Synthetic sector **R² = 0.999** (multiplier R² = `0.907`), mass residual **0.71%**, LOSO **FAC2 = 0.859**, **39.6 ms** median |
-| **Stage 4 Fast Surrogate** | 3 × 120-day seasonal rolling-origin folds vs. CAMx-calibrated CTM | Total **R² = 0.978**, **IOA = 0.994**, **NMSE = 0.0182**, **4.9–8.4 ms** query latency |
-| **Stage 5 Uncertainty + SHAP** | Strict 3-way out-of-sample conformal calibration + TreeSHAP | Empirical 90% CI coverage = **89.01%** (`0.835`, `0.942`, `0.894`), SHAP median **16.4 ms** |
-| **Week 6 LOSO Ablation** | `1,260` LOSO points across Normal / Monsoon / Winter-Inversion | Full 5-Stage **FAC2 = 0.870**, **R = 0.461**, **IOA = 0.629**, **\|FB\| = 0.0004**, **RMSE = 13.48** (vs. Naive OLS `FAC2 = 0.808`, `R = 0.152`, `IOA = 0.359`, `RMSE = 15.76`; Prior-Only `FAC2 = 0.795`, `RMSE = 25.46`) |
-| **API + Test Suite** | FastAPI `TestClient` (`/api/india`, live cache, covariance bands) + unit/fallback suite | **28/28 tests passed**, `/api/attribute` & `/api/simulate` **< 500 ms** |
+Clicking any coordinate inside India triggers sub-second source attribution via one of two explicitly labeled inference paths:
 
-### Verified Multi-City Expansion: Bengaluru (`year=2026`, Laptop CPU)
+1. **Trained `0.01°` High-Resolution Airshed Cities (`airshed_0.01deg` · 5 Metros)**
+   - **Prebuilt & verified:** **Hyderabad, Bengaluru, Kolkata, Chennai, Mumbai** (`~1 km` UrbanEmissions grids + CPCB multi-year hourly panels + Climate TRACE + NASA FIRMS + Open-Meteo ERA5/live feeds).
+   - Runs all 5 stages end-to-end: **Stage 1** PyTorch Spatiotemporal Attention-DAE sensor repair → **Stage 2** CWT + XGBoost regional drift split → **Stage 3** Vectorized Gaussian dispersion + L-BFGS-B Bayesian MAP (`L-BFGS-B` + Laplace covariance) → **Stage 4** Per-sector LightGBM surrogate coupled policy simulation → **Stage 5** Real **TreeSHAP** drivers + Monte Carlo 90% confidence intervals.
+2. **National Live Hybrid Fallback (`national_live_hybrid` · Click Anywhere in India)**
+   - Covers every other Indian coordinate (e.g., Delhi, Pune, Ahmedabad, Patna — all 569 CPCB stations across 33 states/UTs and ~292 cities).
+   - Uses nearest live/repaired CPCB stations, Open-Meteo CAMS + 6×6 wind grid, Climate TRACE point sources, NASA FIRMS fire hotspots, a synthetic CAMS-anchored `4×4` dispersion kernel (`driver_mode="cams_weather_heuristic"`), and UI labels clearly distinguishing **Weather & CAMS Drivers (Heuristic)** from **TreeSHAP + 90% CI**.
 
-| Stage / Check | Observed Result |
-| --- | --- |
-| **Stage 1 Attention-DAE** | **62.9% RMSE drop** vs. linear interpolation (`14.67` vs. `39.58 µg/m³`), Spike **F1 = 0.991**, `30,218` params |
-| **Stage 2 Background Split** | Regional CV mean **IOA = 0.940**, **FAC2 = 1.000**, **\|FB\| = 0.058**, **RMSE = 2.62** |
-| **Stage 3 Physics + MAP** | Synthetic sector **R² = 0.9998**, multiplier **R² = 0.968**, mass residual **0.223%**, LOSO **FAC2 = 0.817** |
-| **Stage 4 Fast Surrogate** | Total CV mean **R² = 0.988**, **IOA = 0.997**, **NMSE = 0.0197**, **FAC2 = 0.997** |
-| **Stage 5 Uncertainty** | Held-out conformal 90% CI fold coverages: **89.6%**, **91.4%**, **86.5%** |
-| **Week 6 LOSO Ablation** | Full 5-Stage (`2,250` points): **FAC2 = 0.812**, **R = 0.435**, **RMSE = 16.76** (vs. Naive OSM **FAC2 = 0.764**, **RMSE = 18.68**; Prior-Only **FAC2 = 0.686**, **RMSE = 29.59**) |
+> Full implementation transparency, per-city evaluation metrics, limitations, and Phase 2 specifications live in **[docs/AUDIT_AND_METHODOLOGY.md](docs/AUDIT_AND_METHODOLOGY.md)**.
 
 ---
 
-## Quickstart
+## Verified 5-City Benchmark Summary
 
-### 1. Environment & Data Acquisition
+All benchmarks use strictly chronological rolling-origin temporal splits (`48 h` embargo) and deterministic leave-one-station-out (LOSO) spatial cross-validation on multi-year CPCB + Open-Meteo ERA5 datasets (`evaluation/` + `artifacts/*/benchmark_report.json`):
+
+| City | `0.01°` Grid Cells | Stations (`n`) | Stage 1 DAE RMSE Drop | Stage 1 Spike F1 | Stage 4 Surrogate R² | Stage 5 90% CI Cov | Week 6 LOSO `full_5stage` FAC2 (vs `naive_osm`) | Week 6 LOSO RMSE Reduction (vs `naive_osm`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| **Hyderabad** | 3,600 (`60×60`) | 14 | **81.51%** (`38.76 → 7.16`) | 0.9820 | 0.9780 | 89.01% | **0.8698** (`+6.19 pp`) | **-14.45%** (`13.48` vs `15.76`) |
+| **Bengaluru** | 3,600 (`60×60`) | 25 | **62.95%** (`39.58 → 14.67`) | 0.9910 | 0.9881 | 89.16% | **0.8124** (`+4.89 pp`) | **-10.31%** (`16.76` vs `18.68`) |
+| **Kolkata** | 3,600 (`60×60`) | 23 | **71.83%** (`43.37 → 12.21`) | 0.9756 | 0.9825 | 90.59% | **0.8816** (`+33.09 pp`) | **-44.82%** (`18.22` vs `33.02`) |
+| **Chennai** | 2,500 (`50×50`) | 16 | **61.36%** (`45.15 → 17.45`) | 0.9820 | 0.9153 | 89.54% | **0.7847** (`+4.24 pp`) | **-11.14%** (`22.79` vs `25.64`) |
+| **Mumbai** | 6,400 (`80×80`) | 80 | **60.73%** (`48.50 → 19.05`) | 0.9385 | 0.9461 | 90.99% | **0.8020** (`+23.10 pp`) | **-28.94%** (`19.23` vs `27.06`) |
+
+*Methodology note: Stage 1 evaluates injected dropouts/spikes; Stage 4/5 metrics evaluate fidelity/calibration against the CAMx-rescaled physical prior targets (not independent chemical speciation measurements); Week 6 evaluates held-out CPCB station total PM2.5. Note that raw spatial neighbor interpolation (`naive_raw_idw`) achieves lower LOSO RMSE in dense networks like Kolkata and Mumbai—motivating Stage 3.5 Ordinary Residual Kriging in Phase 2. See [docs/AUDIT_AND_METHODOLOGY.md](docs/AUDIT_AND_METHODOLOGY.md).*
+
+---
+
+## Core UI & API Capabilities
+
+- **Interactive India Map (`AirshedMap.tsx`)**: Continuous IDW + CAMS India-wide PM2.5 overlay clipped to `indiaBoundary.json`, animated 120-particle live wind streamlines, curved multi-hour upwind plume cone (`outer/mid/core`), CPCB stations (`PM2.5` + `PM10 / NO₂ / SO₂ / O₃ / CO / NH₃` popups when reported), Climate TRACE point sources, NASA FIRMS fire hotspots, explicit `0.01° Prior (t/yr)` city glow toggle, and 24-hour historical timeline scrubber.
+- **Dynamic Sankey & Inspector (`SankeyFlow.tsx`, `ShapTooltip.tsx`)**: `Regional + 7 Local Sectors → Primary Fine PM / Black Carbon / Organic PM / Secondary Aerosols → Total Area AQI`, with `90% CI (±%)` bands, upwind culprits, and explicit provenance labels (**TreeSHAP + 90% CI** vs **CAMS + Meteo · 90% CI**).
+- **Policy Mitigation Simulator (`PolicySliders.tsx`)**: Real-time sliders for `Transport`, `Industry`, `Road & Soil Dust`, `Waste Burning`, `DG Sets`, `Residential`, and `Brick Kilns`, with stage4 LightGBM-coupled simulation on trained metros and fast non-linear secondary estimation nationwide.
+- **Endpoints (`backend/main.py`)**: `GET /api/india`, `GET /api/health`, `GET /api/attribute`, `POST /api/simulate`.
+
+---
+
+## Quick Start (Local Development)
+
+### 1. Backend & ML Environment (Python 3.11+)
 ```powershell
-py -3.11 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -e ".[dev]"
-
-# Download & verify open datasets (or switch city via $env:AIRSHED_CITY="Bengaluru")
-python -m ml.ingestion.download_datasets
-python -m ml.ingestion.load_priors
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e .
+.\.venv\Scripts\uvicorn.exe backend.main:app --host 127.0.0.1 --port 8000
 ```
 
-### 2. Run Full ML Pipeline & Benchmarks (Single Command per City)
+### 2. Frontend UI (React + TypeScript + Vite)
 ```powershell
-# Builds downloads -> 2026 priors -> Stages 1..5 -> Week 6 Chang & Hanna diagnostics
-python -m ml.pipeline --city Hyderabad --epochs 12
-python -m ml.pipeline --city Bengaluru --epochs 10
-```
-
-### 3. Launch API & Dashboard
-```powershell
-# Terminal 1: FastAPI backend (port 8000)
-uvicorn backend.main:app --host 127.0.0.1 --port 8000
-
-# Terminal 2: React/TypeScript UI (port 5173, proxies /api -> :8000)
-cd frontend
+Set-Location frontend
 npm install
 npm run dev
 ```
+Open **`http://localhost:5173/`** in your browser (Vite proxies `/api/*` to `http://127.0.0.1:8000`).
 
-Or run `pytest -v` and `ruff check ml evaluation backend tests` to validate all modules.
+### 3. Build / Re-train Any Trained City Pipeline
+```powershell
+.\.venv\Scripts\python.exe -m ml.pipeline --city Hyderabad
+.\.venv\Scripts\python.exe -m ml.pipeline --city Bengaluru --year 2026
+```
+
+### 4. Tests & Linting
+```powershell
+.\.venv\Scripts\ruff.exe check ml evaluation backend tests
+.\.venv\Scripts\pytest.exe -v
+Set-Location frontend; npm run build
+```
 
 ---
 
-## Dataset Citations & Provenance
+## Project Layout
 
-- **UrbanEmissions.Info (2026):** *APnA Gridded Emission Inventories for Indian Cities (`v2026.3`, 0.01° × 0.01°)* & *50-City WRF-CAMx Source Apportionment Outputs* (`https://doi.org/10.5281/zenodo.6919069`).
-- **Climate TRACE / HDX:** *India Greenhouse Gas and Air Pollutant Emissions (`ind_pm2_5_source.csv`)* (`https://data.humdata.org/dataset/ind-climate-trace`).
-- **CPCB / TSPCB via `india-cpcb-aqi` & Live RSS Feed:** Continuous hourly monitoring records (`2022–2026 UTC`) across 14 Hyderabad stations (`https://github.com/Vonter/india-cpcb-aqi` & `https://airquality.cpcb.gov.in/caaqms/iit_rss_feed_with_coordinates`).
-- **Open-Meteo Historical Weather & Forecast API:** Hourly ERA5/IFS surface meteorology and boundary-layer height (`https://archive-api.open-meteo.com/v1/archive`).
-- **NASA LANCE FIRMS:** Active fire detections (VIIRS NOAA-20 C2 & MODIS C6.1 7-day South Asia NRT feeds, `https://firms.modaps.eosdis.nasa.gov/active_fire/`).
-- **Zenodo Hyderabad Air Quality Archive (`18673989`):** Historical city-level CAMS archive (`https://doi.org/10.5281/zenodo.18673989`).
-
-See [data/README.md](data/README.md) for verified SHA-256 checksums and audit notes.
+- `ml/ingestion/` — dataset downloaders (`download_datasets.py`), prior loaders (`load_priors.py`), live CPCB / Open-Meteo / FIRMS fetchers & SQLite cache (`fetch_live.py`)
+- `ml/stage1_denoiser/` — PyTorch Spatiotemporal Attention-DAE (`dae_model.py`, `train_dae.py`)
+- `ml/stage2_background/` — 48 h kinematic back-trajectories (`back_trajectory.py`) & CWT + XGBoost (`cwt_xgboost.py`)
+- `ml/stage3_physics_bayes/` — diurnal profiles (`diurnal_profiles.py`), vectorized Gaussian kernel (`dispersion_kernel.py`), L-BFGS-B Bayesian MAP assimilator (`map_assimilator.py`)
+- `ml/stage4_surrogate/` — CAMx-rescaled LightGBM per-sector surrogate (`pmf_surrogate.py`) & policy scenario engine (`scenario_engine.py`)
+- `ml/stage5_explainability/` — TreeSHAP explainer (`shap_explainer.py`) & Laplace + split-conformal intervals (`uncertainty.py`)
+- `evaluation/` — temporal/LOSO splitters, Chang & Hanna metrics, multi-regime ablations, and `benchmark_report.py`
+- `backend/` — FastAPI server (`main.py`, `schemas.py`, `engine.py`)
+- `frontend/` — React + TypeScript + Leaflet + Apache ECharts SPA
+- `docs/` — technical audits, scientific caveats, and Phase 2 specifications

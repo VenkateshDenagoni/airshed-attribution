@@ -7,6 +7,7 @@ interface ShapTooltipProps {
   upwindCulprits: UpwindCulprit[];
   advisory?: { health_impact?: string; recommended_action?: string };
   repairedCount?: number;
+  driverMode?: string;
 }
 
 export function ShapTooltip({
@@ -16,6 +17,7 @@ export function ShapTooltip({
   upwindCulprits,
   advisory,
   repairedCount = 0,
+  driverMode,
 }: ShapTooltipProps) {
   const activeKey =
     selectedLink?.source_key && shapDrivers[selectedLink.source_key]
@@ -50,7 +52,11 @@ export function ShapTooltip({
 
       <div className="inspector-split">
         <div className="inspector-pane">
-          <div className="subhead">Top ML &amp; Weather Drivers</div>
+          <div className="subhead">
+            {driverMode === "cams_weather_heuristic"
+              ? "Weather & CAMS Drivers (Heuristic)"
+              : "Top TreeSHAP & Weather Drivers"}
+          </div>
           {drivers.length > 0 ? (
             <ul className="driver-list">
               {drivers.slice(0, 3).map((d) => (

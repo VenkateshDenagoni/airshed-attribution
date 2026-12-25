@@ -748,6 +748,24 @@ export function AirshedMap({
       }
 
       if (layers.stations) {
+        const formatCoPollutants = (stRec: {
+          pm10?: number | null;
+          no2?: number | null;
+          so2?: number | null;
+          ozone?: number | null;
+          co?: number | null;
+          nh3?: number | null;
+        }): string => {
+          const parts: string[] = [];
+          if (stRec.pm10 != null) parts.push(`PM10 ${stRec.pm10.toFixed(0)}`);
+          if (stRec.no2 != null) parts.push(`NO₂ ${stRec.no2.toFixed(1)}`);
+          if (stRec.so2 != null) parts.push(`SO₂ ${stRec.so2.toFixed(1)}`);
+          if (stRec.ozone != null) parts.push(`O₃ ${stRec.ozone.toFixed(1)}`);
+          if (stRec.co != null) parts.push(`CO ${stRec.co.toFixed(2)}`);
+          if (stRec.nh3 != null) parts.push(`NH₃ ${stRec.nh3.toFixed(1)}`);
+          return parts.length > 0 ? `<br/><span style="opacity:0.85">${parts.join(" · ")}</span>` : "";
+        };
+
         for (const st of health.stations) {
           const isRepaired = st.status === "repaired";
           L.circleMarker([st.latitude, st.longitude], {
@@ -760,7 +778,8 @@ export function AirshedMap({
           })
             .bindPopup(
               `<strong>${st.station_id}</strong>${isRepaired ? " (Auto-Repaired)" : ""}` +
-                `<br/>PM2.5: ${st.pm2_5_cleaned} µg/m³`
+                `<br/>PM2.5: <b>${st.pm2_5_cleaned.toFixed(1)} µg/m³</b>` +
+                formatCoPollutants(st)
             )
             .addTo(group);
         }
@@ -813,6 +832,15 @@ export function AirshedMap({
         const scaledPm = basePm != null ? basePm * scenarioScale : null;
         const effAqi = scaledPm != null && scenarioScale !== 1.0 ? computeCpcbAqi(scaledPm) : st.aqi;
         const col = aqiColor(effAqi);
+        const coParts: string[] = [];
+        if (st.pm10 != null) coParts.push(`PM10 ${st.pm10.toFixed(0)}`);
+        if (st.no2 != null) coParts.push(`NO₂ ${st.no2.toFixed(1)}`);
+        if (st.so2 != null) coParts.push(`SO₂ ${st.so2.toFixed(1)}`);
+        if (st.ozone != null) coParts.push(`O₃ ${st.ozone.toFixed(1)}`);
+        if (st.co != null) coParts.push(`CO ${st.co.toFixed(2)}`);
+        if (st.nh3 != null) coParts.push(`NH₃ ${st.nh3.toFixed(1)}`);
+        const coLine =
+          coParts.length > 0 ? `<br/><span style="opacity:0.85">${coParts.join(" · ")}</span>` : "";
         L.circleMarker([st.latitude, st.longitude], {
           renderer,
           radius: mapZoom >= 8 ? 5.4 : 4.2,
@@ -826,7 +854,8 @@ export function AirshedMap({
               `${isRepaired ? " <span style='color:#fbbf24'>[Auto-Repaired]</span>" : ""}<br/>` +
               `${st.city}${st.state ? `, ${st.state}` : ""}<br/>` +
               `PM2.5: <b>${scaledPm != null ? scaledPm.toFixed(1) : "N/A"} µg/m³</b>` +
-              `${effAqi != null ? ` · AQI ${effAqi}` : ""}`
+              `${effAqi != null ? ` · AQI ${effAqi}` : ""}` +
+              coLine
           )
           .addTo(group);
       }

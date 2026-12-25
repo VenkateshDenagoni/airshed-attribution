@@ -553,6 +553,7 @@ export function App() {
                   ? "Live"
                   : "Cached"
             }
+            driverMode={attribution?.driver_mode}
             onSelectLink={handleSelectLink}
           />
 
@@ -563,6 +564,7 @@ export function App() {
             upwindCulprits={attribution?.upwind_culprits ?? []}
             advisory={attribution?.advisory}
             repairedCount={attribution?.repaired_stations_count ?? 0}
+            driverMode={attribution?.driver_mode}
           />
 
           <PolicySliders

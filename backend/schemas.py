@@ -46,6 +46,7 @@ class SankeyLink(BaseModel):
 class AttributionResponse(BaseModel):
     city: str
     resolution_tier: str = "airshed_0.01deg"
+    driver_mode: str = "tree_shap"
     hours_ago: int = 0
     timestamp_utc: str
     lat: float
