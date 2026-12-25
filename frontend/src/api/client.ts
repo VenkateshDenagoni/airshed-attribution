@@ -246,6 +246,7 @@ export async function fetchAttribution(
     timestamp?: string;
     hours_ago?: number;
     mode?: "auto" | "live" | "historical";
+    signal?: AbortSignal;
   }
 ): Promise<AttributionResponse> {
   const params = new URLSearchParams({
@@ -258,7 +259,9 @@ export async function fetchAttribution(
     params.set("hours_ago", String(options.hours_ago));
   }
   if (options?.mode) params.set("mode", options.mode);
-  const res = await fetch(`${API_BASE}/api/attribute?${params.toString()}`);
+  const res = await fetch(`${API_BASE}/api/attribute?${params.toString()}`, {
+    signal: options?.signal,
+  });
   if (!res.ok) throw new Error(`/api/attribute failed (${res.status})`);
   return res.json();
 }
@@ -270,11 +273,13 @@ export async function postSimulate(
   options?: {
     city?: string;
     timestamp?: string;
+    signal?: AbortSignal;
   }
 ): Promise<SimulateResponse> {
   const res = await fetch(`${API_BASE}/api/simulate`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
+    signal: options?.signal,
     body: JSON.stringify({
       lat,
       lon,

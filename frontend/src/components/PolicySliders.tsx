@@ -14,6 +14,9 @@ const SLIDER_DEFS: Array<{ key: string; label: string }> = [
 interface PolicySlidersProps {
   multipliers: Record<string, number>;
   simulation: SimulateResponse | null;
+  baselinePm25?: number;
+  baselineAqi?: number;
+  baselineCategory?: string;
   onChangeMultiplier: (key: string, value: number) => void;
   onApplyPreset: (preset: Record<string, number>) => void;
 }
@@ -21,6 +24,9 @@ interface PolicySlidersProps {
 export function PolicySliders({
   multipliers,
   simulation,
+  baselinePm25,
+  baselineAqi,
+  baselineCategory,
   onChangeMultiplier,
   onApplyPreset,
 }: PolicySlidersProps) {
@@ -91,7 +97,7 @@ export function PolicySliders({
         </div>
       </div>
 
-      {simulation && (
+      {simulation ? (
         <div className="delta-banner">
           <span className="delta-pill">
             Baseline <strong>{simulation.baseline_pm25.toFixed(1)}</strong> (AQI{" "}
@@ -119,6 +125,17 @@ export function PolicySliders({
               </span>
             )}
         </div>
+      ) : (
+        baselinePm25 != null &&
+        baselineAqi != null && (
+          <div className="delta-banner">
+            <span className="delta-pill">
+              Baseline <strong>{baselinePm25.toFixed(1)} µg/m³</strong> (AQI {baselineAqi}
+              {baselineCategory ? ` · ${baselineCategory}` : ""})
+            </span>
+            <span className="delta-pill">Adjust sliders or pick a preset to simulate</span>
+          </div>
+        )
       )}
 
       <div className="sliders-grid">

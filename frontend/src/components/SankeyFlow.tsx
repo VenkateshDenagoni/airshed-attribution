@@ -98,6 +98,7 @@ export function SankeyFlow({ nodes, links, titleSuffix, driverMode, onSelectLink
       series: [
         {
           type: "sankey",
+          animation: false,
           left: 8,
           right: 158,
           top: 8,

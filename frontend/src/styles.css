@@ -362,6 +362,28 @@ body {
   gap: 8px;
 }
 
+.map-header {
+  gap: 6px;
+}
+
+.map-title-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-shrink: 1;
+}
+
+.tier-pill-toggle {
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.tier-pill-toggle:hover {
+  border-color: rgba(56, 189, 248, 0.7);
+  background: rgba(56, 189, 248, 0.2);
+}
+
 .card-header h2 {
   margin: 0;
   font-size: 0.88rem;
@@ -506,6 +528,16 @@ body {
   filter: invert(100%) hue-rotate(180deg) brightness(93%) contrast(88%) saturate(42%);
 }
 
+.leaflet-popup-pane {
+  z-index: 750 !important;
+}
+
+.timeline-badge {
+  min-width: 96px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
 .leaflet-control-attribution {
   background: rgba(8, 12, 22, 0.84) !important;
   color: #94a3b8 !important;
@@ -571,6 +603,14 @@ body {
   height: 7px;
   border-radius: 999px;
   background: linear-gradient(90deg, #16a34a, #84cc16, #eab308, #f97316, #ef4444);
+}
+
+.colorbar-bar-prior {
+  display: inline-block;
+  width: 68px;
+  height: 7px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #0e7490, #06b6d4, #f59e0b, #f97316, #f43f5e);
 }
 
 .right-col {

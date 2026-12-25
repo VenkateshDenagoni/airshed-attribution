@@ -154,8 +154,9 @@ export function App() {
     };
   }, [cityQuery]);
 
-  // Recompute attribution automatically whenever receptor coordinates, feed mode, or timeline change
+  // Fetch spatial attribution for current coordinate & mode/time (abort stale rapid clicks)
   useEffect(() => {
+    const controller = new AbortController();
     let active = true;
     setIsLoadingAttr(true);
     setSimulation(null);
@@ -163,6 +164,7 @@ export function App() {
       city: "auto",
       mode: dataMode,
       hours_ago: hoursAgo,
+      signal: controller.signal,
     })
       .then((res) => {
         if (!active) return;
@@ -177,6 +179,7 @@ export function App() {
         }
       })
       .catch((err: unknown) => {
+        if (err instanceof DOMException && err.name === "AbortError") return;
         if (active) {
           setErrorMsg(String(err));
           setIsLoadingAttr(false);
@@ -184,10 +187,13 @@ export function App() {
       });
     return () => {
       active = false;
+      controller.abort();
     };
   }, [coords.lat, coords.lon, dataMode, hoursAgo]);
 
-  // Synchronize Policy Simulator strictly behind resolved attribution for exact baseline parity
+  const isPolicyActive = Object.values(multipliers).some((v) => Math.abs(v - 1.0) > 1e-3);
+
+  // Only hit /api/simulate when policy sliders are actively modified from 100% baseline
   useEffect(() => {
     if (!attribution) return;
     if (
@@ -196,10 +202,16 @@ export function App() {
     ) {
       return;
     }
+    if (!isPolicyActive) {
+      setSimulation(null);
+      return;
+    }
+    const controller = new AbortController();
     let active = true;
     postSimulate(attribution.lat, attribution.lon, multipliers, {
       city: attribution.resolution_tier === "airshed_0.01deg" ? attribution.city : undefined,
       timestamp: attribution.timestamp_utc,
+      signal: controller.signal,
     })
       .then((res) => {
         if (active) setSimulation(res);
@@ -207,8 +219,18 @@ export function App() {
       .catch(() => {});
     return () => {
       active = false;
+      controller.abort();
     };
-  }, [attribution?.lat, attribution?.lon, attribution?.total_pm25_ug, attribution?.timestamp_utc, coords.lat, coords.lon, multipliers]);
+  }, [
+    attribution?.lat,
+    attribution?.lon,
+    attribution?.total_pm25_ug,
+    attribution?.timestamp_utc,
+    coords.lat,
+    coords.lon,
+    isPolicyActive,
+    multipliers,
+  ]);
 
   const trainedSet = useMemo(
     () =>
@@ -333,7 +355,6 @@ export function App() {
     return healthCache[attribution.city.toLowerCase()] ?? null;
   }, [attribution, healthCache]);
 
-  const isPolicyActive = Object.values(multipliers).some((v) => Math.abs(v - 1.0) > 1e-3);
   const activeNodes =
     isPolicyActive && simulation ? simulation.sankey_nodes : attribution?.sankey_nodes ?? [];
   const activeLinks =
@@ -570,6 +591,9 @@ export function App() {
           <PolicySliders
             multipliers={multipliers}
             simulation={simulation}
+            baselinePm25={attribution?.total_pm25_ug}
+            baselineAqi={attribution?.aqi}
+            baselineCategory={attribution?.aqi_category}
             onChangeMultiplier={handleMultiplierChange}
             onApplyPreset={setMultipliers}
           />

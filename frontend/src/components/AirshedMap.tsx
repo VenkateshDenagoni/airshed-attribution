@@ -462,6 +462,8 @@ export function AirshedMap({
 
   const [mapZoom, setMapZoom] = useState<number>(5);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
+  const [cityHeatMode, setCityHeatMode] = useState<"prior" | "ambient">("prior");
+  const lastMarkerClickMsRef = useRef<number>(0);
   const [layers, setLayers] = useState({
     heatmap: true,
     wind: true,
@@ -568,6 +570,7 @@ export function AirshedMap({
 
     map.on("zoomend", () => setMapZoom(map.getZoom()));
     map.on("click", (ev: L.LeafletMouseEvent) => {
+      if (performance.now() - lastMarkerClickMsRef.current < 160) return;
       onSelectCoordRef.current(ev.latlng.lat, ev.latlng.lng, false);
     });
 
@@ -675,30 +678,37 @@ export function AirshedMap({
     };
   }, [layers.wind]);
 
-  // Continuous All-India Heatmap (always active under India borders)
+  const isCityPriorActive =
+    layers.heatmap &&
+    cityHeatMode === "prior" &&
+    mapZoom >= 9 &&
+    attribution?.resolution_tier === "airshed_0.01deg" &&
+    cityHeatmap != null;
+
+  // Continuous All-India Heatmap (always active; acts as smooth ambient backdrop outside 0.01 deg grid)
   useEffect(() => {
     const group = nationalHeatRef.current;
     if (!group) return;
     group.clearLayers();
     if (!layers.heatmap || !nationalHeatmap) return;
+    const natOpacity = isCityPriorActive ? (mapZoom >= 10 ? 0.42 : 0.52) : 0.85;
     L.imageOverlay(nationalHeatmap.url, nationalHeatmap.bounds, {
-      opacity: mapZoom >= 10 && attribution?.resolution_tier === "airshed_0.01deg" ? 0.25 : 0.85,
+      opacity: natOpacity,
       interactive: false,
     }).addTo(group);
-  }, [layers.heatmap, nationalHeatmap, mapZoom, attribution?.resolution_tier]);
+  }, [layers.heatmap, nationalHeatmap, isCityPriorActive, mapZoom]);
 
-  // High-resolution 0.01 deg city emission heatmap smoothly fades in at zoom >= 9 inside prebuilt metros
+  // High-resolution 0.01 deg city emission heatmap smoothly overlays at zoom >= 9 when selected
   useEffect(() => {
     const group = cityHeatRef.current;
     if (!group) return;
     group.clearLayers();
-    if (!layers.heatmap || !cityHeatmap || mapZoom < 9) return;
-    if (attribution?.resolution_tier !== "airshed_0.01deg") return;
+    if (!isCityPriorActive || !cityHeatmap) return;
     L.imageOverlay(cityHeatmap.url, cityHeatmap.bounds, {
-      opacity: 0.9,
+      opacity: 0.86,
       interactive: false,
     }).addTo(group);
-  }, [layers.heatmap, cityHeatmap, mapZoom, attribution?.resolution_tier]);
+  }, [isCityPriorActive, cityHeatmap]);
 
   // Seamless marker layer across zoom levels (India-wide + high-res metro overlay)
   useEffect(() => {
@@ -706,6 +716,16 @@ export function AirshedMap({
     const renderer = canvasRendererRef.current;
     if (!group || !renderer) return;
     group.clearLayers();
+
+    const popupOpts: L.PopupOptions = {
+      autoPanPaddingTopLeft: L.point(56, 20),
+      autoPanPaddingBottomRight: L.point(24, 48),
+      maxWidth: 320,
+    };
+    const stopMarkerProp = (ev: L.LeafletMouseEvent) => {
+      lastMarkerClickMsRef.current = performance.now();
+      L.DomEvent.stopPropagation(ev);
+    };
 
     const insideTrainedMetro =
       mapZoom >= 9 && attribution?.resolution_tier === "airshed_0.01deg" && health != null;
@@ -723,9 +743,11 @@ export function AirshedMap({
             fillOpacity: outerPlumeRing ? (inside ? 0.96 : 0.42) : 0.78,
             weight: inside ? 2.2 : 1.2,
           })
+            .on("click", stopMarkerProp)
             .bindPopup(
               `<strong>${pt.name}</strong>${inside ? ` <span style="color:#38bdf8">[Upwind]</span>` : ""}` +
-                `<br/>${pt.sector} · ${pt.emissions_tpy.toFixed(1)} t/yr PM2.5`
+                `<br/>${pt.sector} · ${pt.emissions_tpy.toFixed(1)} t/yr PM2.5`,
+              popupOpts
             )
             .addTo(group);
         }
@@ -742,7 +764,8 @@ export function AirshedMap({
             fillOpacity: outerPlumeRing ? (inside ? 0.95 : 0.45) : 0.85,
             weight: inside ? 1.8 : 1,
           })
-            .bindPopup(`NASA FIRMS Fire · FRP ${fire.frp} MW · ${fire.acq_date}`)
+            .on("click", stopMarkerProp)
+            .bindPopup(`NASA FIRMS Fire · FRP ${fire.frp} MW · ${fire.acq_date}`, popupOpts)
             .addTo(group);
         }
       }
@@ -776,10 +799,12 @@ export function AirshedMap({
             fillOpacity: 0.96,
             weight: isRepaired ? 2.4 : 1.8,
           })
+            .on("click", stopMarkerProp)
             .bindPopup(
               `<strong>${st.station_id}</strong>${isRepaired ? " (Auto-Repaired)" : ""}` +
                 `<br/>PM2.5: <b>${st.pm2_5_cleaned.toFixed(1)} µg/m³</b>` +
-                formatCoPollutants(st)
+                formatCoPollutants(st),
+              popupOpts
             )
             .addTo(group);
         }
@@ -800,9 +825,11 @@ export function AirshedMap({
           fillOpacity: inside ? 0.95 : 0.52,
           weight: inside ? 2 : 1,
         })
+          .on("click", stopMarkerProp)
           .bindPopup(
             `<strong>${pt.name}</strong>${inside ? ` <span style="color:#38bdf8">[Upwind]</span>` : ""}` +
-              `<br/>Climate TRACE: ${pt.sector} · ${pt.emissions_tpy.toFixed(0)} t/yr`
+              `<br/>Climate TRACE: ${pt.sector} · ${pt.emissions_tpy.toFixed(0)} t/yr`,
+            popupOpts
           )
           .addTo(group);
       }
@@ -819,7 +846,8 @@ export function AirshedMap({
           fillOpacity: inside ? 0.95 : 0.65,
           weight: 1,
         })
-          .bindPopup(`NASA FIRMS Fire · FRP ${fire.frp.toFixed(1)} MW · ${fire.acq_date}`)
+          .on("click", stopMarkerProp)
+          .bindPopup(`NASA FIRMS Fire · FRP ${fire.frp.toFixed(1)} MW · ${fire.acq_date}`, popupOpts)
           .addTo(group);
       }
     }
@@ -849,13 +877,15 @@ export function AirshedMap({
           fillOpacity: 0.92,
           weight: isRepaired ? 2.1 : 1.0,
         })
+          .on("click", stopMarkerProp)
           .bindPopup(
             `<strong>${st.station_name ?? st.station_id ?? "CPCB Station"}</strong>` +
               `${isRepaired ? " <span style='color:#fbbf24'>[Auto-Repaired]</span>" : ""}<br/>` +
               `${st.city}${st.state ? `, ${st.state}` : ""}<br/>` +
               `PM2.5: <b>${scaledPm != null ? scaledPm.toFixed(1) : "N/A"} µg/m³</b>` +
               `${effAqi != null ? ` · AQI ${effAqi}` : ""}` +
-              coLine
+              coLine,
+            popupOpts
           )
           .addTo(group);
       }
@@ -877,7 +907,10 @@ export function AirshedMap({
             direction: "top",
             offset: [0, -8],
           })
-          .on("click", () => onSelectCoordRef.current(hub.center_lat, hub.center_lon, true))
+          .on("click", (ev: L.LeafletMouseEvent) => {
+            stopMarkerProp(ev);
+            onSelectCoordRef.current(hub.center_lat, hub.center_lon, true);
+          })
           .addTo(group);
       }
     }
@@ -980,11 +1013,15 @@ export function AirshedMap({
       fillOpacity: 0.98,
       weight: 2.2,
     })
+      .on("click", (ev: L.LeafletMouseEvent) => {
+        lastMarkerClickMsRef.current = performance.now();
+        L.DomEvent.stopPropagation(ev);
+      })
       .bindTooltip(
         attribution
           ? `${attribution.city}: ${attribution.total_pm25_ug.toFixed(1)} µg/m³ · AQI ${attribution.aqi}`
           : "Selected receptor",
-        { permanent: true, direction: "top", offset: [0, -10], className: "receptor-tooltip" }
+        { permanent: false, direction: "top", offset: [0, -10], className: "receptor-tooltip" }
       )
       .addTo(group);
   }, [layers.cone, attribution, outerPlumeRing, selectedLat, selectedLon, mapZoom]);
@@ -993,26 +1030,29 @@ export function AirshedMap({
     setLayers((prev) => ({ ...prev, [key]: !prev[key] }));
 
   const plumeProps = (attribution?.upwind_plume_geojson?.properties ?? {}) as PlumeProperties;
-  const isCityPriorGlow =
-    attribution?.resolution_tier === "airshed_0.01deg" && mapZoom >= 9 && layers.heatmap;
+  const isTrainedZoom = attribution?.resolution_tier === "airshed_0.01deg" && mapZoom >= 9;
+  const isCityPriorGlow = isTrainedZoom && cityHeatMode === "prior" && layers.heatmap && cityHeatmap != null;
 
   return (
     <div className="card map-card">
-      <div className="card-header">
-        <h2>
-          {attribution?.resolution_tier === "airshed_0.01deg" && mapZoom >= 9
-            ? `${attribution.city} 0.01° Airshed`
-            : "All-India Air Quality"}
-          {isCityPriorGlow && (
-            <span
-              className="tier-pill-sm"
-              style={{ marginLeft: 7 }}
-              title="UrbanEmissions 0.01° annual emission prior glow (t/yr)"
+      <div className="card-header map-header">
+        <div className="map-title-group">
+          <h2>
+            {mapZoom >= 8 && attribution
+              ? `${attribution.city}${attribution.resolution_tier === "airshed_0.01deg" ? " 0.01°" : ""} Airshed`
+              : "All-India Air Quality"}
+          </h2>
+          {isTrainedZoom && layers.heatmap && (
+            <button
+              type="button"
+              className="tier-pill-sm tier-pill-toggle"
+              onClick={() => setCityHeatMode((m) => (m === "prior" ? "ambient" : "prior"))}
+              title="Click to switch between 0.01° emission prior (t/yr) and live ambient PM2.5 heatmap"
             >
-              0.01° Prior (t/yr)
-            </span>
+              {cityHeatMode === "prior" ? "0.01° Prior" : "Live Ambient"}
+            </button>
           )}
-        </h2>
+        </div>
         <div className="layer-toggles">
           <button
             type="button"
@@ -1065,7 +1105,11 @@ export function AirshedMap({
         {attribution && (
           <div className="map-hud-pill">
             <span>
-              {selectedLat.toFixed(3)}°N, {selectedLon.toFixed(3)}°E
+              <strong>{attribution.city}</strong> · {attribution.total_pm25_ug.toFixed(1)} µg/m³
+              (AQI {attribution.aqi})
+            </span>
+            <span>
+              · {selectedLat.toFixed(3)}°N, {selectedLon.toFixed(3)}°E
             </span>
             {plumeProps.fetch_km != null && (
               <span>
@@ -1108,13 +1152,15 @@ export function AirshedMap({
           onPointerUp={(e) => e.currentTarget.blur()}
           onMouseUp={(e) => e.currentTarget.blur()}
         />
-        <span className="badge">{hoursAgo === 0 ? "Now (LIVE)" : `-${hoursAgo}h Snapshot`}</span>
+        <span className="badge timeline-badge">
+          {hoursAgo === 0 ? "Now (LIVE)" : `-${hoursAgo}h Snapshot`}
+        </span>
       </div>
 
       <div className="map-legend">
         <span className="colorbar-wrap">
           <span>{isCityPriorGlow ? "Prior Intensity" : "PM2.5"}</span>
-          <span className="colorbar-bar-aqi" />
+          <span className={isCityPriorGlow ? "colorbar-bar-prior" : "colorbar-bar-aqi"} />
           <span>{isCityPriorGlow ? "High t/yr" : "250+ µg/m³"}</span>
         </span>
         <span>
