@@ -158,6 +158,67 @@ class SQLiteTTLCache:
         with self._connect() as conn:
             return pd.read_sql_query(sql, conn, params=[cutoff, *station_keys])
 
+    def get_history_snapshot(
+        self,
+        target_utc: datetime,
+        tolerance_minutes: int = 90,
+        lookback_hours: int = 72,
+    ) -> dict[str, dict[str, Any]]:
+        """Return nearest logged CPCB observation per station within ±tolerance_minutes of target_utc."""
+        target_epoch = (
+            target_utc.replace(tzinfo=UTC) if target_utc.tzinfo is None else target_utc.astimezone(UTC)
+        ).timestamp()
+        cutoff = datetime.now(UTC).timestamp() - lookback_hours * 3600.0
+        tol_sec = tolerance_minutes * 60.0
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT station_key, timestamp_utc, pm2_5, pm10, no2, so2
+                FROM live_station_history
+                WHERE ts_epoch >= ?
+                """,
+                (cutoff,),
+            ).fetchall()
+
+        best: dict[str, tuple[float, dict[str, Any]]] = {}
+        for st_key, ts_str, pm25, pm10, no2, so2 in rows:
+            if not ts_str:
+                continue
+            try:
+                obs_epoch = datetime.fromisoformat(str(ts_str)).timestamp()
+            except ValueError:
+                continue
+            diff = abs(obs_epoch - target_epoch)
+            if diff > tol_sec:
+                continue
+            prev = best.get(st_key)
+            if prev is None or diff < prev[0]:
+                best[st_key] = (
+                    diff,
+                    {
+                        "timestamp_utc": str(ts_str),
+                        "pm2_5": pm25,
+                        "pm10": pm10,
+                        "no2": no2,
+                        "so2": so2,
+                    },
+                )
+        return {k: v[1] for k, v in best.items()}
+
+    def get_station_series(
+        self,
+        station_keys: list[str],
+        hours: int = 48,
+    ) -> pd.DataFrame:
+        """Return deduplicated hourly observation series from SQLite history ordered by timestamp."""
+        df = self.get_recent_station_history(station_keys, hours=hours)
+        if df.empty:
+            return df
+        df = df.copy()
+        df["timestamp_utc"] = pd.to_datetime(df["timestamp_utc"], utc=True, errors="coerce")
+        df = df.dropna(subset=["timestamp_utc"]).sort_values("timestamp_utc")
+        return df.drop_duplicates(subset=["station_key", "timestamp_utc"], keep="last").reset_index(drop=True)
+
     def get(self, key: str, ttl_seconds: int | None = None) -> Any | None:
         ttl = self.default_ttl_seconds if ttl_seconds is None else ttl_seconds
         now_ts = datetime.now(UTC).timestamp()
@@ -422,7 +483,7 @@ async def fetch_openmeteo_past_winds(
         "past_days": past_days,
         "forecast_days": 1,
         "hourly": (
-            "temperature_2m,relative_humidity_2m,precipitation,"
+            "temperature_2m,relative_humidity_2m,precipitation,surface_pressure,"
             "wind_speed_10m,wind_direction_10m,boundary_layer_height"
         ),
         "wind_speed_unit": "ms",
@@ -441,6 +502,7 @@ async def fetch_openmeteo_past_winds(
     t_arr = h.get("temperature_2m", [])
     rh_arr = h.get("relative_humidity_2m", [])
     pr_arr = h.get("precipitation", [])
+    sp_arr = h.get("surface_pressure", [])
 
     for idx, ts in enumerate(times):
         if str(ts) > now_iso:
@@ -458,9 +520,11 @@ async def fetch_openmeteo_past_winds(
                 "temperature_2m": float(t_arr[idx] if idx < len(t_arr) and t_arr[idx] is not None else 26.0),
                 "relative_humidity_2m": float(rh_arr[idx] if idx < len(rh_arr) and rh_arr[idx] is not None else 60.0),
                 "precipitation": float(pr_arr[idx] if idx < len(pr_arr) and pr_arr[idx] is not None else 0.0),
+                "surface_pressure": float(sp_arr[idx] if idx < len(sp_arr) and sp_arr[idx] is not None else 960.0),
             }
         )
-    series = series[-28:]
+    tail_n = 28 if past_days <= 1 else 72
+    series = series[-tail_n:]
     ttl_cache.set(cache_key, series)
     return series
 
@@ -510,7 +574,8 @@ async def fetch_openmeteo_air_quality(
                 "so2": float(so_arr[idx] if idx < len(so_arr) and so_arr[idx] is not None else 6.0),
             }
         )
-    rows = rows[-28:]
+    tail_n = 28 if past_days <= 1 else 72
+    rows = rows[-tail_n:]
     ttl_cache.set(cache_key, rows)
     return rows
 
@@ -550,25 +615,46 @@ async def fetch_india_wind_and_cams_grid(
     v_vals: list[float] = []
     cams_pts: list[dict[str, float]] = []
 
-    for idx, (la, lo) in enumerate(zip(pt_lats, pt_lons)):
-        wh = w_items[idx].get("hourly", {}) if idx < len(w_items) else {}
-        times = wh.get("time", [])
-        h_idx = next((i for i, t in enumerate(times) if str(t) >= now_iso), max(len(times) - 1, 0))
-        ws_list = wh.get("wind_speed_10m", [1.5])
-        wd_list = wh.get("wind_direction_10m", [180.0])
-        ws = float(ws_list[h_idx] if h_idx < len(ws_list) and ws_list[h_idx] is not None else 1.5)
-        wd = float(wd_list[h_idx] if h_idx < len(wd_list) and wd_list[h_idx] is not None else 180.0)
-        rad = np.deg2rad(wd)
-        u_vals.append(round(float(-ws * np.sin(rad)), 2))
-        v_vals.append(round(float(-ws * np.cos(rad)), 2))
+    ref_times = w_items[0].get("hourly", {}).get("time", []) if w_items else []
+    cur_idx = next((i for i, t in enumerate(ref_times) if str(t) >= now_iso), max(len(ref_times) - 1, 0))
+    hist_start = max(0, cur_idx - 24)
+    hist_indices = list(range(hist_start, cur_idx + 1))
 
-        aqh = aq_items[idx].get("hourly", {}) if idx < len(aq_items) else {}
-        pm_l = aqh.get("pm2_5", [20.0])
-        du_l = aqh.get("dust", [4.0])
-        aq_idx = min(h_idx, max(len(pm_l) - 1, 0))
-        pm_v = float(pm_l[aq_idx] if aq_idx < len(pm_l) and pm_l[aq_idx] is not None else 20.0)
-        du_v = float(du_l[aq_idx] if aq_idx < len(du_l) and du_l[aq_idx] is not None else 4.0)
-        cams_pts.append({"lat": la, "lon": lo, "pm2_5": round(pm_v, 1), "dust": round(du_v, 1)})
+    hourly_frames: list[dict[str, Any]] = []
+    for k_idx in hist_indices:
+        fu: list[float] = []
+        fv: list[float] = []
+        fpm: list[float] = []
+        fdu: list[float] = []
+        for idx in range(len(pt_lats)):
+            wh = w_items[idx].get("hourly", {}) if idx < len(w_items) else {}
+            ws_list = wh.get("wind_speed_10m", [1.5])
+            wd_list = wh.get("wind_direction_10m", [180.0])
+            ws = float(ws_list[k_idx] if k_idx < len(ws_list) and ws_list[k_idx] is not None else 1.5)
+            wd = float(wd_list[k_idx] if k_idx < len(wd_list) and wd_list[k_idx] is not None else 180.0)
+            rad = np.deg2rad(wd)
+            fu.append(round(float(-ws * np.sin(rad)), 2))
+            fv.append(round(float(-ws * np.cos(rad)), 2))
+
+            aqh = aq_items[idx].get("hourly", {}) if idx < len(aq_items) else {}
+            pm_l = aqh.get("pm2_5", [20.0])
+            du_l = aqh.get("dust", [4.0])
+            aq_k = min(k_idx, max(len(pm_l) - 1, 0))
+            pm_v = float(pm_l[aq_k] if aq_k < len(pm_l) and pm_l[aq_k] is not None else 20.0)
+            du_v = float(du_l[aq_k] if aq_k < len(du_l) and du_l[aq_k] is not None else 4.0)
+            fpm.append(round(pm_v, 1))
+            fdu.append(round(du_v, 1))
+        ts_lbl = str(ref_times[k_idx]) + ":00+00:00" if k_idx < len(ref_times) else now_iso
+        hourly_frames.append({"timestamp_utc": ts_lbl, "u": fu, "v": fv, "pm2_5": fpm, "dust": fdu})
+
+    if hourly_frames:
+        last_f = hourly_frames[-1]
+        u_vals = last_f["u"]
+        v_vals = last_f["v"]
+        cams_pts = [
+            {"lat": la, "lon": lo, "pm2_5": pm_v, "dust": du_v}
+            for la, lo, pm_v, du_v in zip(pt_lats, pt_lons, last_f["pm2_5"], last_f["dust"])
+        ]
 
     payload = {
         "wind_grid": {
@@ -578,6 +664,7 @@ async def fetch_india_wind_and_cams_grid(
             "v": v_vals,
         },
         "cams_points": cams_pts,
+        "history": hourly_frames,
     }
     ttl_cache.set(cache_key, payload)
     return payload
@@ -594,7 +681,7 @@ async def asyncio_gather_text(
         params={
             "latitude": lats_str,
             "longitude": lons_str,
-            "past_days": 0,
+            "past_days": 1,
             "forecast_days": 1,
             "hourly": "wind_speed_10m,wind_direction_10m",
             "wind_speed_unit": "ms",
@@ -607,7 +694,7 @@ async def asyncio_gather_text(
         params={
             "latitude": lats_str,
             "longitude": lons_str,
-            "past_days": 0,
+            "past_days": 1,
             "forecast_days": 1,
             "hourly": "pm2_5,dust",
             "timezone": "UTC",

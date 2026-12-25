@@ -27,7 +27,7 @@ export function PolicySliders({
   return (
     <div className="card policy-card">
       <div className="card-header">
-        <h2>Stage 4 Policy What-If Simulator</h2>
+        <h2>Policy What-If Simulator</h2>
         <div className="preset-row">
           <button
             type="button"
@@ -84,7 +84,9 @@ export function PolicySliders({
             Reset
           </button>
           <span className="badge">
-            {simulation ? `${simulation.inference_ms.toFixed(1)} ms` : "Ready"}
+            {simulation
+              ? `${simulation.inference_ms.toFixed(1)} ms${simulation.model_mode === "stage4_surrogate_coupled" ? " · Stage 4 ML" : ""}`
+              : "Ready"}
           </span>
         </div>
       </div>

@@ -34,8 +34,8 @@ body {
   flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
-  gap: 8px 14px;
-  padding: 9px 18px;
+  gap: 6px 14px;
+  padding: 7px 16px;
   background: rgba(15, 23, 42, 0.92);
   border-bottom: 1px solid var(--border);
   backdrop-filter: blur(8px);
@@ -77,6 +77,16 @@ body {
   background: rgba(56, 189, 248, 0.14);
   color: #7dd3fc;
   border: 1px solid rgba(56, 189, 248, 0.3);
+}
+
+.tier-pill-muted {
+  font-size: 0.68rem;
+  font-weight: 500;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(34, 197, 94, 0.12);
+  color: #86efac;
+  border: 1px solid rgba(34, 197, 94, 0.32);
 }
 
 .tier-pill-sm {
@@ -201,7 +211,7 @@ body {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 8px;
-  padding: 7px 18px 0;
+  padding: 6px 16px 0;
 }
 
 @media (max-width: 960px) {
@@ -214,11 +224,11 @@ body {
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: 10px;
-  padding: 7px 11px;
+  padding: 5px 10px;
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: 3px;
+  gap: 2px;
 }
 
 .metric-label {
@@ -324,8 +334,8 @@ body {
 .main-grid {
   display: grid;
   grid-template-columns: 1.1fr 1fr;
-  gap: 10px;
-  padding: 7px 18px 10px;
+  gap: 9px;
+  padding: 6px 16px 8px;
   flex: 1;
 }
 
@@ -339,10 +349,10 @@ body {
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: 12px;
-  padding: 10px 12px;
+  padding: 8px 11px;
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 5px;
 }
 
 .card-header {
@@ -424,12 +434,12 @@ body {
   display: flex;
   flex-direction: column;
   flex: 1;
-  min-height: 430px;
+  min-height: 405px;
 }
 
 .map-container {
   flex: 1;
-  min-height: 430px;
+  min-height: 405px;
   width: 100%;
   border-radius: 9px;
   overflow: hidden;
@@ -468,6 +478,11 @@ body {
 .hud-highlight {
   color: #67e8f9;
   font-weight: 500;
+}
+
+.hud-scenario {
+  color: #4ade80;
+  font-weight: 600;
 }
 
 .timeline-bar {
@@ -566,7 +581,7 @@ body {
 
 .sankey-box {
   width: 100%;
-  height: 194px;
+  height: 182px;
 }
 
 .shap-card {
@@ -646,7 +661,7 @@ body {
 }
 
 .policy-card {
-  gap: 6px;
+  gap: 5px;
 }
 
 .preset-row {

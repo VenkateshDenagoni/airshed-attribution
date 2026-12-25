@@ -198,12 +198,17 @@ def _compute_upwind_3km_exposure(
     px = sx + 2.0 * ux
     py = sy + 2.0 * uy
     out = np.empty(len(panel), dtype=np.float32)
+    cx32 = cx.astype(np.float32)[None, :]
+    cy32 = cy.astype(np.float32)[None, :]
+    q32 = q.astype(np.float32)
+    px32 = px.astype(np.float32)
+    py32 = py.astype(np.float32)
+    inv_2sig2 = np.float32(-1.0 / (2.0 * 2.5**2))
     chunk = 16384
-    inv_2sig2 = 1.0 / (2.0 * 2.5**2)
     for start in range(0, len(panel), chunk):
         end = min(len(panel), start + chunk)
-        d2 = (px[start:end, None] - cx[None, :]) ** 2 + (py[start:end, None] - cy[None, :]) ** 2
-        out[start:end] = (np.exp(-d2 * inv_2sig2) @ q).astype(np.float32)
+        d2 = (px32[start:end, None] - cx32) ** 2 + (py32[start:end, None] - cy32) ** 2
+        out[start:end] = np.exp(d2 * inv_2sig2) @ q32
     return np.log1p(out)
 
 
@@ -292,6 +297,10 @@ def train_and_evaluate_stage2(city: str | None = None) -> dict[str, object]:
 
     hourly_merge_cols = [
         "timestamp_utc",
+        "c_regional_pred",
+    ]
+    static_hour_cols = [
+        "timestamp_utc",
         "temperature_2m",
         "relative_humidity_2m",
         "precipitation",
@@ -306,11 +315,16 @@ def train_and_evaluate_stage2(city: str | None = None) -> dict[str, object]:
         "doy_cos",
         "is_weekend",
         "c_regional_obs",
-        "c_regional_pred",
     ]
-    panel_base = panel[
-        ["timestamp_utc", "station_id", "latitude", "longitude", "pm2_5_cleaned", "station_pm25_lag24", *SENSOR_COLS.values()]
-    ].merge(st_priors, on="station_id", how="left")
+    panel_base = (
+        panel[
+            ["timestamp_utc", "station_id", "latitude", "longitude", "pm2_5_cleaned", "station_pm25_lag24", *SENSOR_COLS.values()]
+        ]
+        .merge(st_priors, on="station_id", how="left")
+        .merge(hourly_base[static_hour_cols], on="timestamp_utc", how="inner")
+    )
+    panel_base["upwind_3km_pm25"] = _compute_upwind_3km_exposure(panel_base, grid_df, city=cfg.city_name)
+    panel_base["delta_local_obs"] = np.maximum(panel_base["pm2_5_cleaned"] - panel_base["c_regional_obs"], 0.0)
 
     for tr_h, te_h, fold in splits:
         cwt = CWTGrid(center_lat=cfg.center_lat, center_lon=cfg.center_lon).fit(
@@ -324,7 +338,7 @@ def train_and_evaluate_stage2(city: str | None = None) -> dict[str, object]:
             learning_rate=0.04,
             subsample=0.85,
             colsample_bytree=0.85,
-            n_jobs=4,
+            n_jobs=-1,
             random_state=42,
         )
         reg_model.fit(h_fold.loc[tr_h, REGIONAL_COLS], np.log1p(np.maximum(c_reg_obs[tr_h], 0.0)))
@@ -336,8 +350,6 @@ def train_and_evaluate_stage2(city: str | None = None) -> dict[str, object]:
         fold_reg_metrics.append(reg_m)
 
         p_fold = panel_base.merge(h_fold[hourly_merge_cols], on="timestamp_utc", how="inner")
-        p_fold["upwind_3km_pm25"] = _compute_upwind_3km_exposure(p_fold, grid_df, city=cfg.city_name)
-        p_fold["delta_local_obs"] = np.maximum(p_fold["pm2_5_cleaned"] - p_fold["c_regional_obs"], 0.0)
 
         ts_train_set = set(h_fold.loc[tr_h, "timestamp_utc"])
         ts_test_set = set(h_fold.loc[te_h, "timestamp_utc"])
@@ -350,7 +362,7 @@ def train_and_evaluate_stage2(city: str | None = None) -> dict[str, object]:
             learning_rate=0.045,
             subsample=0.85,
             colsample_bytree=0.85,
-            n_jobs=4,
+            n_jobs=-1,
             random_state=42,
         )
         loc_model.fit(p_fold.loc[p_tr, LOCAL_COLS], np.log1p(p_fold.loc[p_tr, "delta_local_obs"]))
@@ -382,15 +394,13 @@ def train_and_evaluate_stage2(city: str | None = None) -> dict[str, object]:
         learning_rate=0.04,
         subsample=0.85,
         colsample_bytree=0.85,
-        n_jobs=4,
+        n_jobs=-1,
         random_state=101,
     )
     prod_reg.fit(h_full[REGIONAL_COLS], np.log1p(np.maximum(c_reg_obs, 0.0)))
     h_full["c_regional_pred"] = np.expm1(np.maximum(prod_reg.predict(h_full[REGIONAL_COLS]), 0.0))
 
     p_full = panel_base.merge(h_full[hourly_merge_cols], on="timestamp_utc", how="inner")
-    p_full["upwind_3km_pm25"] = _compute_upwind_3km_exposure(p_full, grid_df, city=cfg.city_name)
-    p_full["delta_local_obs"] = np.maximum(p_full["pm2_5_cleaned"] - p_full["c_regional_obs"], 0.0)
 
     prod_loc = xgb.XGBRegressor(
         n_estimators=280,
@@ -398,7 +408,7 @@ def train_and_evaluate_stage2(city: str | None = None) -> dict[str, object]:
         learning_rate=0.045,
         subsample=0.85,
         colsample_bytree=0.85,
-        n_jobs=4,
+        n_jobs=-1,
         random_state=101,
     )
     prod_loc.fit(p_full[LOCAL_COLS], np.log1p(p_full["delta_local_obs"]))

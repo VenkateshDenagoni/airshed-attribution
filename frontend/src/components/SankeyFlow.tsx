@@ -104,7 +104,7 @@ export function SankeyFlow({ nodes, links, titleSuffix, onSelectLink }: SankeyFl
           nodeWidth: 12,
           nodeGap: 12,
           nodeAlign: "justify",
-          layoutIterations: 64,
+          layoutIterations: 0,
           emphasis: { focus: "adjacency" },
           data: coloredNodes,
           links: links.map((l) => ({ ...l })),

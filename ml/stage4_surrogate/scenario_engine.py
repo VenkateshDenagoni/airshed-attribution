@@ -44,16 +44,21 @@ class ScenarioResult:
     simulated_category: str
     delta_aqi: int
     multipliers_applied: dict[str, float]
+    model_mode: str = "linear"
 
 
 def simulate_policy_scenario(
     baseline_sectors_ug: dict[str, float],
     policy_multipliers: dict[str, float] | None = None,
+    *,
+    secondary_coupling: float = 0.0,
+    surrogate_sector_overrides: dict[str, float] | None = None,
 ) -> ScenarioResult:
-    """Apply user slider multipliers (e.g. transport=0.7 -> -30%) to sector predictions.
+    """Apply policy sliders with optional Stage 4 surrogate & secondary precursor coupling.
 
     Every unspecified group defaults to ``1.0`` (no policy intervention). Multipliers
-    are clamped to ``[0.0, 2.0]``.
+    are clamped to ``[0.0, 2.0]``. With default ``secondary_coupling=0.0`` and no
+    overrides, scaling is strictly linear so analytical unit identities hold.
     """
     raw_mult = policy_multipliers or {}
     applied = {
@@ -62,7 +67,31 @@ def simulate_policy_scenario(
     }
 
     base_clean = {grp: max(0.0, float(baseline_sectors_ug.get(grp, 0.0))) for grp in POLICY_GROUPS}
-    sim_clean = {grp: round(base_clean[grp] * applied[grp], 4) for grp in POLICY_GROUPS}
+    sim_clean = {
+        grp: round(
+            float(surrogate_sector_overrides[grp])
+            if surrogate_sector_overrides and grp in surrogate_sector_overrides
+            else base_clean[grp] * applied[grp],
+            4,
+        )
+        for grp in POLICY_GROUPS
+    }
+
+    if secondary_coupling > 0.0 and base_clean["regional"] > 0.0:
+        precursors = ("transport", "industry", "waste", "dgset", "bricks")
+        base_prec = sum(base_clean[g] for g in precursors)
+        if base_prec > 0.5:
+            sim_prec = sum(sim_clean[g] for g in precursors)
+            prec_ratio = sim_prec / base_prec
+            sec_factor = min(1.22, max(0.78, 1.0 + secondary_coupling * (prec_ratio - 1.0)))
+            if abs(prec_ratio - 1.0) > 1e-4:
+                sim_clean["regional"] = round(max(0.0, sim_clean["regional"] * sec_factor), 4)
+
+    mode_lbl = (
+        "stage4_surrogate_coupled"
+        if surrogate_sector_overrides
+        else ("nonlinear_secondary" if secondary_coupling > 0.0 else "linear")
+    )
 
     base_tot = float(sum(base_clean.values()))
     sim_tot = float(sum(sim_clean.values()))
@@ -85,4 +114,5 @@ def simulate_policy_scenario(
         simulated_category=sim_cat,
         delta_aqi=sim_aqi - base_aqi,
         multipliers_applied=applied,
+        model_mode=mode_lbl,
     )

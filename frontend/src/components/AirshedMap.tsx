@@ -15,6 +15,7 @@ interface AirshedMapProps {
   selectedLat: number;
   selectedLon: number;
   hoursAgo: number;
+  scenarioDeltaPct?: number;
   flyTarget: { lat: number; lon: number; zoom: number; nonce: number } | null;
   onSelectCoordinate: (lat: number, lon: number, autoZoom?: boolean) => void;
   onChangeHoursAgo: (hoursAgo: number) => void;
@@ -30,6 +31,22 @@ interface PlumeProperties {
     core?: number[][];
   };
   centerline?: [number, number][];
+}
+
+function computeCpcbAqi(pm25: number): number {
+  const bps: Array<[number, number, number, number]> = [
+    [0, 30, 0, 50],
+    [30, 60, 51, 100],
+    [60, 90, 101, 200],
+    [90, 120, 201, 300],
+    [120, 250, 301, 400],
+    [250, 500, 401, 500],
+  ];
+  const c = Math.max(0, pm25);
+  for (const [cLo, cHi, iLo, iHi] of bps) {
+    if (c <= cHi) return Math.round(((iHi - iLo) / Math.max(cHi - cLo, 1e-6)) * (c - cLo) + iLo);
+  }
+  return 500;
 }
 
 function aqiColor(aqi: number | null): string {
@@ -161,7 +178,8 @@ function clipCanvasToIndia(
 /** Build continuous India PM2.5 heatmap fused from live CPCB + CAMS points in EPSG:3857. */
 function buildNationalHeatmapOverlay(
   stations: IndiaStation[],
-  camsPoints: Array<{ lat: number; lon: number; pm2_5: number; dust: number }>
+  camsPoints: Array<{ lat: number; lon: number; pm2_5: number; dust: number }>,
+  scaleFactor = 1.0
 ): { url: string; bounds: L.LatLngBoundsExpression } | null {
   const validSt = stations.filter(
     (s) => (s.pm2_5_repaired ?? s.pm2_5) != null && s.latitude >= 6 && s.latitude <= 38
@@ -225,7 +243,7 @@ function buildNationalHeatmapOverlay(
       const aqEst = wAqSum > 0 ? vAqSum / wAqSum : stEst;
       // Smooth spatial blend: CPCB dominates near cities, CAMS fills rural & mountain interiors cleanly
       const stTrust = Math.min(0.82, maxStW / (maxStW + 1.4));
-      const fused = stTrust * stEst + (1 - stTrust) * aqEst;
+      const fused = (stTrust * stEst + (1 - stTrust) * aqEst) * scaleFactor;
 
       const [r, g, b, a] = sampleIndiaAqiRgba(fused);
       const idx = (py * W + pxX) * 4;
@@ -427,6 +445,7 @@ export function AirshedMap({
   selectedLat,
   selectedLon,
   hoursAgo,
+  scenarioDeltaPct = 0,
   flyTarget,
   onSelectCoordinate,
   onChangeHoursAgo,
@@ -473,10 +492,19 @@ export function AirshedMap({
     return () => window.clearInterval(id);
   }, [isPlaying, hoursAgo, onChangeHoursAgo]);
 
+  const scenarioScale = useMemo(
+    () => (Math.abs(scenarioDeltaPct) >= 0.5 ? Math.max(0.15, 1 + scenarioDeltaPct / 100) : 1.0),
+    [scenarioDeltaPct]
+  );
+
   const nationalHeatmap = useMemo(() => {
     if (!indiaOverview) return null;
-    return buildNationalHeatmapOverlay(indiaOverview.stations, indiaOverview.cams_points ?? []);
-  }, [indiaOverview]);
+    return buildNationalHeatmapOverlay(
+      indiaOverview.stations,
+      indiaOverview.cams_points ?? [],
+      scenarioScale
+    );
+  }, [indiaOverview, scenarioScale]);
 
   const cityHeatmap = useMemo(
     () => (health ? buildSmoothedCityHeatmap(health.grid_heatmap) : null),
@@ -781,7 +809,10 @@ export function AirshedMap({
       const ordered = [...indiaOverview.stations].sort((a, b) => (a.aqi ?? -1) - (b.aqi ?? -1));
       for (const st of ordered) {
         const isRepaired = st.status === "repaired";
-        const col = aqiColor(st.aqi);
+        const basePm = st.pm2_5_repaired ?? st.pm2_5;
+        const scaledPm = basePm != null ? basePm * scenarioScale : null;
+        const effAqi = scaledPm != null && scenarioScale !== 1.0 ? computeCpcbAqi(scaledPm) : st.aqi;
+        const col = aqiColor(effAqi);
         L.circleMarker([st.latitude, st.longitude], {
           renderer,
           radius: mapZoom >= 8 ? 5.4 : 4.2,
@@ -794,8 +825,8 @@ export function AirshedMap({
             `<strong>${st.station_name ?? st.station_id ?? "CPCB Station"}</strong>` +
               `${isRepaired ? " <span style='color:#fbbf24'>[Auto-Repaired]</span>" : ""}<br/>` +
               `${st.city}${st.state ? `, ${st.state}` : ""}<br/>` +
-              `PM2.5: <b>${(st.pm2_5_repaired ?? st.pm2_5) ?? "N/A"} µg/m³</b>` +
-              `${st.aqi != null ? ` · AQI ${st.aqi} (${st.aqi_category})` : ""}`
+              `PM2.5: <b>${scaledPm != null ? scaledPm.toFixed(1) : "N/A"} µg/m³</b>` +
+              `${effAqi != null ? ` · AQI ${effAqi}` : ""}`
           )
           .addTo(group);
       }
@@ -827,6 +858,7 @@ export function AirshedMap({
     attribution?.resolution_tier,
     mapZoom,
     outerPlumeRing,
+    scenarioScale,
     layers.factories,
     layers.fires,
     layers.stations,
@@ -932,6 +964,8 @@ export function AirshedMap({
     setLayers((prev) => ({ ...prev, [key]: !prev[key] }));
 
   const plumeProps = (attribution?.upwind_plume_geojson?.properties ?? {}) as PlumeProperties;
+  const isCityPriorGlow =
+    attribution?.resolution_tier === "airshed_0.01deg" && mapZoom >= 9 && layers.heatmap;
 
   return (
     <div className="card map-card">
@@ -940,6 +974,15 @@ export function AirshedMap({
           {attribution?.resolution_tier === "airshed_0.01deg" && mapZoom >= 9
             ? `${attribution.city} 0.01° Airshed`
             : "All-India Air Quality"}
+          {isCityPriorGlow && (
+            <span
+              className="tier-pill-sm"
+              style={{ marginLeft: 7 }}
+              title="UrbanEmissions 0.01° annual emission prior glow (t/yr)"
+            >
+              0.01° Prior (t/yr)
+            </span>
+          )}
         </h2>
         <div className="layer-toggles">
           <button
@@ -1005,6 +1048,12 @@ export function AirshedMap({
                 · Upwind: {upwindCounts.factories} plants, {upwindCounts.fires} fires
               </span>
             )}
+            {Math.abs(scenarioDeltaPct) >= 0.5 && (
+              <span className="hud-scenario">
+                · Scenario {scenarioDeltaPct > 0 ? "+" : ""}
+                {scenarioDeltaPct.toFixed(1)}%
+              </span>
+            )}
           </div>
         )}
       </div>
@@ -1030,14 +1079,14 @@ export function AirshedMap({
           onPointerUp={(e) => e.currentTarget.blur()}
           onMouseUp={(e) => e.currentTarget.blur()}
         />
-        <span className="badge">{hoursAgo === 0 ? "Now (LIVE)" : `-${hoursAgo}h ago`}</span>
+        <span className="badge">{hoursAgo === 0 ? "Now (LIVE)" : `-${hoursAgo}h Snapshot`}</span>
       </div>
 
       <div className="map-legend">
         <span className="colorbar-wrap">
-          <span>PM2.5</span>
+          <span>{isCityPriorGlow ? "Prior Intensity" : "PM2.5"}</span>
           <span className="colorbar-bar-aqi" />
-          <span>250+ µg/m³</span>
+          <span>{isCityPriorGlow ? "High t/yr" : "250+ µg/m³"}</span>
         </span>
         <span>
           <span className="legend-dot" style={{ background: "#22c55e" }} />

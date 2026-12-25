@@ -101,6 +101,7 @@ export interface SimulateResponse {
   sankey_nodes: SankeyNode[];
   sankey_links: SankeyLink[];
   inference_ms: number;
+  model_mode?: string;
 }
 
 export interface HealthResponse {
@@ -180,6 +181,7 @@ export interface IndiaOverviewResponse {
   status: string;
   api_key_required: boolean;
   source_note: string;
+  hours_ago?: number;
   total_stations: number;
   total_cities: number;
   data_freshness_utc: string | null;
@@ -275,8 +277,15 @@ export async function postSimulate(
   return res.json();
 }
 
-export async function fetchIndiaOverview(refresh = false): Promise<IndiaOverviewResponse> {
-  const res = await fetch(`${API_BASE}/api/india${refresh ? "?refresh=true" : ""}`);
+export async function fetchIndiaOverview(
+  refresh = false,
+  hoursAgo = 0
+): Promise<IndiaOverviewResponse> {
+  const params = new URLSearchParams();
+  if (refresh) params.set("refresh", "true");
+  if (hoursAgo > 0) params.set("hours_ago", String(hoursAgo));
+  const qs = params.toString();
+  const res = await fetch(`${API_BASE}/api/india${qs ? `?${qs}` : ""}`);
   if (!res.ok) throw new Error(`/api/india failed (${res.status})`);
   return res.json();
 }

@@ -15,6 +15,8 @@ from typing import Any
 import httpx
 import numpy as np
 import pandas as pd
+import torch
+import xgboost as xgb
 
 from ml.config import (
     CITY_REGISTRY,
@@ -40,7 +42,9 @@ from ml.ingestion.load_priors import (
     load_firms_fires,
 )
 from ml.ingestion.spatial_index import AirshedSpatialIndex, bbox_mask, latlon_to_local_km
-from ml.stage1_denoiser.dae_model import detect_physical_faults
+from ml.stage1_denoiser.dae_model import SensorAttentionDAE, detect_physical_faults
+from ml.stage2_background.back_trajectory import CWTGrid, build_trajectory_features
+from ml.stage2_background.cwt_xgboost import REGIONAL_COLS, _add_synoptic_and_calendar_features
 from ml.stage3_physics_bayes.dispersion_kernel import VectorizedDispersionModel
 from ml.stage3_physics_bayes.map_assimilator import BayesianMAPAssimilator
 from ml.stage4_surrogate.pmf_surrogate import (
@@ -366,6 +370,75 @@ class CityContext:
         self.surrogate = PerSectorSurrogate.load(s4_path) if s4_path.exists() else None
         self.shap_explainer = Stage5ShapExplainer(self.surrogate) if self.surrogate is not None else None
 
+        # Load trained Stage 1 Attention-DAE and Stage 2 CWT + XGBoost for live runtime inference
+        self.dae_model: SensorAttentionDAE | None = None
+        self.dae_station_idx: dict[str, int] = {}
+        self.dae_stations: list[str] = []
+        self.dae_st_mean = np.array([], dtype=np.float64)
+        self.dae_st_std = np.array([], dtype=np.float64)
+        self.dae_window_offsets: tuple[int, ...] = (-24, -12, -6, -4, -2, -1, 0, 1, 2, 4, 6, 12, 24)
+        self.dae_inv_w = np.array([], dtype=np.float64)
+        dae_path = art_dir / "stage1_dae.pt"
+        if dae_path.exists():
+            try:
+                ckpt = torch.load(dae_path, map_location="cpu", weights_only=False)
+                self.dae_stations = [str(s) for s in ckpt["stations"]]
+                self.dae_station_idx = {s: i for i, s in enumerate(self.dae_stations)}
+                self.dae_st_mean = np.asarray(ckpt["st_mean"], dtype=np.float64)
+                self.dae_st_std = np.asarray(ckpt["st_std"], dtype=np.float64)
+                self.dae_window_offsets = tuple(int(v) for v in ckpt.get("window_offsets", self.dae_window_offsets))
+                center_idx = self.dae_window_offsets.index(0) if 0 in self.dae_window_offsets else 6
+                m_dae = SensorAttentionDAE(
+                    in_features=int(ckpt["in_features"]),
+                    n_stations=len(self.dae_stations),
+                    n_tokens=len(self.dae_window_offsets),
+                    center_idx=center_idx,
+                )
+                m_dae.load_state_dict(ckpt["state_dict"])
+                m_dae.eval()
+                self.dae_model = m_dae
+                st_meta = (
+                    self.recent_panel.groupby("station_id")[["latitude", "longitude"]]
+                    .first()
+                    .reindex(self.dae_stations)
+                )
+                slat = st_meta["latitude"].fillna(self.cfg.center_lat).to_numpy(dtype=np.float64)
+                slon = st_meta["longitude"].fillna(self.cfg.center_lon).to_numpy(dtype=np.float64)
+                sx, sy = latlon_to_local_km(slat, slon, ref_lat=self.cfg.center_lat, ref_lon=self.cfg.center_lon)
+                dmat = np.hypot(sx[:, None] - sx[None, :], sy[:, None] - sy[None, :])
+                inv_w = np.exp(-dmat / 10.0)
+                np.fill_diagonal(inv_w, 0.0)
+                self.dae_inv_w = inv_w
+            except (OSError, KeyError, RuntimeError, ValueError) as exc:
+                logger.warning("Skipping Stage 1 DAE runtime load for %s: %s", self.cfg.city_name, exc)
+        self.has_stage1_dae = self.dae_model is not None
+
+        self.reg_xgb: xgb.XGBRegressor | None = None
+        self.cwt_grid: CWTGrid | None = None
+        reg_path = art_dir / "stage2_regional_xgb.ubj"
+        cwt_path = art_dir / "stage2_cwt_grid.npz"
+        if reg_path.exists() and cwt_path.exists():
+            try:
+                reg_m = xgb.XGBRegressor()
+                reg_m.load_model(reg_path)
+                cwt_npz = np.load(cwt_path)
+                cwt_obj = CWTGrid(
+                    center_lat=self.cfg.center_lat,
+                    center_lon=self.cfg.center_lon,
+                    cell_deg=float(cwt_npz["cell_deg"]),
+                )
+                cwt_obj.lat_min = float(cwt_npz["lat_min"])
+                cwt_obj.lat_max = float(cwt_npz["lat_max"])
+                cwt_obj.lon_min = float(cwt_npz["lon_min"])
+                cwt_obj.lon_max = float(cwt_npz["lon_max"])
+                cwt_obj.cwt_grid = np.asarray(cwt_npz["cwt_grid"], dtype=np.float64)
+                cwt_obj.global_mean = float(cwt_npz["global_mean"])
+                self.reg_xgb = reg_m
+                self.cwt_grid = cwt_obj
+            except (OSError, KeyError, ValueError) as exc:
+                logger.warning("Skipping Stage 2 runtime load for %s: %s", self.cfg.city_name, exc)
+        self.has_stage2_regional = self.reg_xgb is not None and self.cwt_grid is not None
+
         latest_ts = self.available_timestamps[-1]
         latest_rows = self.recent_panel[self.recent_panel["timestamp_utc"] == latest_ts]
         self.latest_stations = [
@@ -399,6 +472,258 @@ class CityContext:
             tot = max(float(r["FPRM"] + r["PEC"] + r["POA"]), 1e-6)
             fracs[grp] = (float(r["FPRM"]) / tot, float(r["PEC"]) / tot, float(r["POA"]) / tot)
         return fracs
+
+    def repair_live_stations_with_dae(
+        self,
+        raw_rows: list[dict[str, Any]],
+        hist_df: pd.DataFrame,
+        past_winds: list[dict[str, Any]],
+        target_ts: pd.Timestamp,
+    ) -> dict[str, tuple[float, bool]] | None:
+        """Run trained Stage 1 Spatiotemporal Attention-DAE over trailing SQLite station ticks."""
+        if self.dae_model is None or not raw_rows or hist_df.empty:
+            return None
+        ts_col = pd.to_datetime(hist_df["timestamp_utc"], utc=True, errors="coerce")
+        valid_hist = hist_df.loc[ts_col.notna()].copy()
+        valid_hist["ts_dt"] = ts_col.loc[ts_col.notna()]
+        if valid_hist["ts_dt"].nunique() < 3:
+            return None
+
+        n_tok = len(self.dae_window_offsets)
+        n_st = len(self.dae_stations)
+        pm_raw = np.full((n_tok, n_st), np.nan, dtype=np.float64)
+        pm10_raw = np.full((n_tok, n_st), np.nan, dtype=np.float64)
+        no2_raw = np.full((n_tok, n_st), np.nan, dtype=np.float64)
+
+        cur_by_id = {
+            str(r.get("station_id") or r.get("station_name") or ""): r
+            for r in raw_rows
+        }
+        matched_ids = [sid for sid in cur_by_id if sid in self.dae_station_idx]
+        if len(matched_ids) < 2:
+            return None
+
+        # Precompute nearest historical lookup per station for negative causal offsets
+        hist_epochs = valid_hist["ts_dt"].astype("int64").to_numpy() / 1e9
+        h_keys = valid_hist["station_key"].astype(str).to_numpy()
+        h_pm25 = pd.to_numeric(valid_hist["pm2_5"], errors="coerce").to_numpy(dtype=np.float64)
+        h_pm10 = pd.to_numeric(valid_hist["pm10"], errors="coerce").to_numpy(dtype=np.float64)
+        h_no2 = pd.to_numeric(valid_hist["no2"], errors="coerce").to_numpy(dtype=np.float64)
+        target_epoch = float(target_ts.timestamp())
+
+        st_groups: dict[str, list[int]] = {}
+        for idx_h, sk in enumerate(h_keys):
+            if sk in self.dae_station_idx:
+                st_groups.setdefault(sk, []).append(idx_h)
+
+        # Populate token grid aligned with WINDOW_OFFSETS (future >0 clamped causally to t=0)
+        unique_neg = sorted({min(off, 0) for off in self.dae_window_offsets})
+        neg_cache: dict[int, int] = {}
+        meteo_rows: list[dict[str, float]] = []
+        w_epochs = (
+            np.array([pd.to_datetime(w["timestamp_utc"], utc=True).timestamp() for w in past_winds], dtype=np.float64)
+            if past_winds
+            else np.array([], dtype=np.float64)
+        )
+
+        for off in unique_neg:
+            t_ep = target_epoch + off * 3600.0
+            slot_row = len(neg_cache)
+            neg_cache[off] = slot_row
+            if off == 0:
+                for sid, r in cur_by_id.items():
+                    j = self.dae_station_idx.get(sid)
+                    if j is None:
+                        continue
+                    pm_raw[slot_row, j] = float(r["pm2_5"]) if r.get("pm2_5") is not None else np.nan
+                    pm10_raw[slot_row, j] = float(r["pm10"]) if r.get("pm10") is not None else np.nan
+                    no2_raw[slot_row, j] = float(r["no2"]) if r.get("no2") is not None else np.nan
+            else:
+                for sid, row_idxs in st_groups.items():
+                    j = self.dae_station_idx[sid]
+                    idxs = np.asarray(row_idxs, dtype=np.int64)
+                    diffs = np.abs(hist_epochs[idxs] - t_ep)
+                    best_k = int(np.argmin(diffs))
+                    if diffs[best_k] <= 5400.0:
+                        r_i = idxs[best_k]
+                        pm_raw[slot_row, j] = h_pm25[r_i]
+                        pm10_raw[slot_row, j] = h_pm10[r_i]
+                        no2_raw[slot_row, j] = h_no2[r_i]
+
+        tok_map = [neg_cache[min(off, 0)] for off in self.dae_window_offsets]
+        pm_seq = pm_raw[tok_map].copy()
+        pm10_seq = pm10_raw[tok_map]
+        no2_seq = no2_raw[tok_map]
+
+        for off in self.dae_window_offsets:
+            q_ep = target_epoch + min(off, 0) * 3600.0
+            if len(w_epochs):
+                w_row = past_winds[int(np.argmin(np.abs(w_epochs - q_ep)))]
+                u_v, v_v = float(w_row["u_wind"]), float(w_row["v_wind"])
+                t_v = float(w_row.get("temperature_2m", 26.0))
+                rh_v = float(w_row.get("relative_humidity_2m", 60.0))
+                pr_v = float(w_row.get("precipitation", 0.0))
+                pb_v = float(w_row.get("pblh_m", 500.0))
+                hr = pd.to_datetime(w_row["timestamp_utc"], utc=True).hour
+            else:
+                u_v, v_v, t_v, rh_v, pr_v, pb_v, hr = 1.5, -0.8, 26.0, 60.0, 0.0, 500.0, target_ts.hour
+            meteo_rows.append(
+                {
+                    "u": u_v / 3.0,
+                    "v": v_v / 3.0,
+                    "temp": (t_v - 26.0) / 6.0,
+                    "rh": (rh_v - 60.0) / 20.0,
+                    "rain": math.log1p(max(pr_v, 0.0)),
+                    "pblh": (math.log1p(max(pb_v, 10.0)) - 6.3) / 0.8,
+                    "hr_s": math.sin(2.0 * math.pi * hr / 24.0),
+                    "hr_c": math.cos(2.0 * math.pi * hr / 24.0),
+                }
+            )
+        meteo_mat = np.array(
+            [[m["u"], m["v"], m["temp"], m["rh"], m["rain"], m["pblh"], m["hr_s"], m["hr_c"]] for m in meteo_rows],
+            dtype=np.float32,
+        )
+
+        fault_mask = np.zeros_like(pm_seq, dtype=bool)
+        for j in range(n_st):
+            fault_mask[:, j] = detect_physical_faults(pm_seq[:, j])
+        obs_mask = np.isfinite(pm_seq) & (pm_seq >= 1.5) & (pm_seq <= 900.0) & (~fault_mask)
+
+        pm_log = np.log1p(np.clip(np.nan_to_num(pm_seq, nan=0.0), 0.0, 900.0))
+        pm_z_obs = np.where(obs_mask, (pm_log - self.dae_st_mean[None, :]) / self.dae_st_std[None, :], 0.0).astype(
+            np.float32
+        )
+        lin_raw = np.empty_like(pm_seq, dtype=np.float64)
+        city_fallback = float(np.nanmedian(pm_seq[obs_mask])) if np.any(obs_mask) else 35.0
+        for j in range(n_st):
+            if np.any(obs_mask[:, j]):
+                lin_raw[:, j] = pd.Series(np.where(obs_mask[:, j], pm_seq[:, j], np.nan)).interpolate(
+                    method="linear", limit_direction="both"
+                ).to_numpy()
+            else:
+                lin_raw[:, j] = city_fallback
+        lin_z = ((np.log1p(np.clip(lin_raw, 0.0, 900.0)) - self.dae_st_mean[None, :]) / self.dae_st_std[None, :]).astype(
+            np.float32
+        )
+
+        num = np.where(obs_mask, pm_z_obs, 0.0) @ self.dae_inv_w.T
+        den = obs_mask.astype(np.float64) @ self.dae_inv_w.T
+        peer_idw_z = np.divide(num, np.maximum(den, 1e-6), out=np.zeros_like(num), where=den > 1e-6).astype(np.float32)
+        masked_z = np.where(obs_mask, pm_z_obs, np.nan)
+        city_med_z = np.nan_to_num(np.nanmedian(masked_z, axis=1), nan=0.0).astype(np.float32)
+        city_med_grid = np.broadcast_to(city_med_z[:, None], (n_tok, n_st))
+
+        pm10_z = np.where(
+            obs_mask & np.isfinite(pm10_seq),
+            np.clip((np.log1p(np.maximum(np.nan_to_num(pm10_seq, nan=0.0), 0.0)) - 3.9) / 0.7, -4.0, 4.0),
+            0.0,
+        ).astype(np.float32)
+        no2_z = np.where(
+            obs_mask & np.isfinite(no2_seq),
+            np.clip((np.log1p(np.maximum(np.nan_to_num(no2_seq, nan=0.0), 0.0)) - 2.7) / 0.7, -4.0, 4.0),
+            0.0,
+        ).astype(np.float32)
+        co_zero = np.zeros_like(pm10_z, dtype=np.float32)
+        meteo_bcast = np.broadcast_to(meteo_mat[:, None, :], (n_tok, n_st, meteo_mat.shape[1]))
+
+        step_feats = np.concatenate(
+            [
+                np.stack([pm_z_obs, obs_mask.astype(np.float32), lin_z, peer_idw_z, city_med_grid, pm10_z, no2_z, co_zero], axis=-1),
+                meteo_bcast,
+            ],
+            axis=-1,
+        ).astype(np.float32)
+
+        center_pos = self.dae_window_offsets.index(0) if 0 in self.dae_window_offsets else 6
+        s_idxs = np.array([self.dae_station_idx[sid] for sid in matched_ids], dtype=np.int64)
+        bx = torch.from_numpy(np.transpose(step_feats[:, s_idxs, :], (1, 0, 2)).copy())
+        bst = torch.from_numpy(s_idxs)
+        banc = torch.from_numpy(lin_z[center_pos, s_idxs].copy())
+        with torch.no_grad():
+            z_hat, spk_logit = self.dae_model(bx, bst, banc)
+        z_arr = z_hat.numpy()
+        spk_arr = torch.sigmoid(spk_logit).numpy()
+
+        out: dict[str, tuple[float, bool]] = {}
+        for k_idx, sid in enumerate(matched_ids):
+            st_i = int(s_idxs[k_idx])
+            ug_hat = float(np.expm1(np.clip(self.dae_st_mean[st_i] + self.dae_st_std[st_i] * z_arr[k_idx], 0.0, np.log1p(900.0))))
+            is_bad = (not bool(obs_mask[center_pos, st_i])) or bool(spk_arr[k_idx] >= 0.65)
+            out[sid] = (round(ug_hat, 2), is_bad)
+        return out
+
+    def predict_live_regional_stage2(
+        self,
+        past_winds: list[dict[str, Any]],
+        cleaned_city: list[dict[str, Any]],
+        c_reg_obs: float,
+        target_ts: pd.Timestamp,
+    ) -> float:
+        """Evaluate Stage 2 CWT + XGBoost regional drift predictor on trailing live winds."""
+        if self.reg_xgb is None or self.cwt_grid is None or not past_winds:
+            return c_reg_obs
+        w_df = pd.DataFrame(past_winds).copy()
+        w_df["timestamp_utc"] = pd.to_datetime(w_df["timestamp_utc"], utc=True)
+        w_df = w_df[w_df["timestamp_utc"] <= target_ts].sort_values("timestamp_utc")
+        if w_df.empty:
+            return c_reg_obs
+        if len(w_df) < 48:
+            # Pad leading hours smoothly using earliest wind frame so 48h CWT horizon is well-formed
+            pad_n = 48 - len(w_df)
+            first_row = w_df.iloc[0].to_dict()
+            pads = []
+            first_ts = pd.Timestamp(first_row["timestamp_utc"])
+            for p_i in range(pad_n, 0, -1):
+                r_p = dict(first_row)
+                r_p["timestamp_utc"] = first_ts - pd.Timedelta(hours=p_i)
+                pads.append(r_p)
+            w_df = pd.concat([pd.DataFrame(pads), w_df], ignore_index=True)
+
+        u_arr = pd.to_numeric(w_df["u_wind"], errors="coerce").fillna(1.2).to_numpy(dtype=np.float64)
+        v_arr = pd.to_numeric(w_df["v_wind"], errors="coerce").fillna(-0.6).to_numpy(dtype=np.float64)
+        w_df["wind_speed_10m"] = np.hypot(u_arr, v_arr)
+        w_df["wind_direction_10m"] = (np.degrees(np.arctan2(-u_arr, -v_arr)) + 360.0) % 360.0
+        w_df["pblh_filled"] = np.clip(pd.to_numeric(w_df["pblh_m"], errors="coerce").fillna(500.0), 40.0, 2600.0)
+        w_df["pblh_is_missing"] = 0.0
+        for col_name, default_val in (
+            ("surface_pressure", 960.0),
+            ("temperature_2m", 26.0),
+            ("relative_humidity_2m", 60.0),
+            ("precipitation", 0.0),
+        ):
+            if col_name in w_df.columns:
+                w_df[col_name] = pd.to_numeric(w_df[col_name], errors="coerce").fillna(default_val)
+            else:
+                w_df[col_name] = default_val
+
+        traj_df, traj_lats, traj_lons = build_trajectory_features(
+            w_df, point_sources=self.point_sources_df, city=self.cfg.city_name, horizon_hours=48
+        )
+        h_feat = _add_synoptic_and_calendar_features(
+            w_df.drop(columns=["u_wind", "v_wind"], errors="ignore").merge(traj_df, on="timestamp_utc", how="inner")
+        )
+        cwt_feats = self.cwt_grid.transform(traj_lats, traj_lons)
+        h_feat = pd.concat([h_feat.reset_index(drop=True), cwt_feats.reset_index(drop=True)], axis=1)
+
+        def _med(col: str, default: float) -> float:
+            vals = [float(r[col]) for r in cleaned_city if r.get(col) is not None and np.isfinite(float(r[col]))]
+            return float(np.median(vals)) if vals else default
+
+        pm10_vals = [float(r["pm10"]) for r in cleaned_city if r.get("pm10") is not None and np.isfinite(float(r["pm10"]))]
+        h_feat["city_pm10_p20"] = float(np.percentile(pm10_vals, 20)) if pm10_vals else max(c_reg_obs * 1.4, 25.0)
+        h_feat["city_pm10_med"] = float(np.median(pm10_vals)) if pm10_vals else max(c_reg_obs * 1.8, 35.0)
+        h_feat["city_no2"] = _med("no2", 22.0)
+        h_feat["city_so2"] = _med("so2", 8.0)
+        h_feat["city_co"] = 0.7
+        h_feat["city_o3"] = 28.0
+        h_feat["reg_lag24"] = c_reg_obs
+        h_feat["reg_lag48"] = c_reg_obs
+        h_feat["reg_lag72"] = c_reg_obs
+        h_feat["reg_roll7d_lag48"] = c_reg_obs
+
+        last_x = h_feat.iloc[[-1]][REGIONAL_COLS].astype(np.float32)
+        c_reg_ml = float(np.expm1(max(float(self.reg_xgb.predict(last_x)[0]), 0.0)))
+        return float(np.clip(0.55 * c_reg_ml + 0.45 * c_reg_obs, 4.0, 220.0))
 
     def resolve_timestamp(self, timestamp_utc: str | None) -> pd.Timestamp:
         if not timestamp_utc:
@@ -485,7 +810,11 @@ def build_sankey_graph(
     links: list[dict[str, Any]] = []
     nodes: list[dict[str, Any]] = []
 
-    for grp in POLICY_GROUPS:
+    ordered_groups = [
+        "regional",
+        *sorted((g for g in POLICY_GROUPS if g != "regional"), key=lambda g: float(group_ug.get(g, 0.0)), reverse=True),
+    ]
+    for grp in ordered_groups:
         val = max(0.0, float(group_ug.get(grp, 0.0)))
         if val < 0.25:
             continue
@@ -707,8 +1036,8 @@ class AirshedEngine:
                 await asyncio.wait_for(
                     asyncio.gather(
                         fetch_openmeteo_spatial_grid(cfg.center_lat, cfg.center_lon, cache=self._ttl_cache),
-                        fetch_openmeteo_past_winds(cfg.center_lat, cfg.center_lon, past_days=1, cache=self._ttl_cache),
-                        fetch_openmeteo_air_quality(cfg.center_lat, cfg.center_lon, past_days=1, cache=self._ttl_cache),
+                        fetch_openmeteo_past_winds(cfg.center_lat, cfg.center_lon, past_days=2, cache=self._ttl_cache),
+                        fetch_openmeteo_air_quality(cfg.center_lat, cfg.center_lon, past_days=2, cache=self._ttl_cache),
                     ),
                     timeout=7.0,
                 )
@@ -763,21 +1092,62 @@ class AirshedEngine:
                     return val
         return None
 
+    def _apply_history_snapshot(
+        self,
+        raw_rows: list[dict[str, Any]],
+        target_ts: pd.Timestamp,
+        scale_fallback: float = 1.0,
+        tol_minutes: int = 90,
+    ) -> list[dict[str, Any]]:
+        """Substitute real logged SQLite CPCB readings near target_ts, scaling missing stations smoothly."""
+        if not raw_rows:
+            return []
+        snap = self._ttl_cache.get_history_snapshot(target_ts.to_pydatetime(), tolerance_minutes=tol_minutes)
+        out: list[dict[str, Any]] = []
+        for r in raw_rows:
+            item = dict(r)
+            key = str(item.get("station_id") or item.get("station_name") or "").strip()
+            rec = snap.get(key)
+            if rec is not None and rec.get("pm2_5") is not None:
+                item["pm2_5"] = rec["pm2_5"]
+                if rec.get("pm10") is not None:
+                    item["pm10"] = rec["pm10"]
+                if rec.get("no2") is not None:
+                    item["no2"] = rec["no2"]
+                if rec.get("so2") is not None:
+                    item["so2"] = rec["so2"]
+                if rec.get("timestamp_utc"):
+                    item["timestamp_utc"] = rec["timestamp_utc"]
+            elif abs(scale_fallback - 1.0) > 1e-4 and item.get("pm2_5") is not None:
+                item["pm2_5"] = round(float(item["pm2_5"]) * scale_fallback, 2)
+            out.append(item)
+        return out
+
     def _detect_and_repair_stations(
-        self, raw_rows: list[dict[str, Any]]
+        self,
+        raw_rows: list[dict[str, Any]],
+        ctx: CityContext | None = None,
+        past_winds: list[dict[str, Any]] | None = None,
+        target_ts: pd.Timestamp | None = None,
     ) -> tuple[list[dict[str, Any]], list[str]]:
-        """Detect live sensor dropouts, flatlines, or isolated spikes and repair via neighbors."""
+        """Detect live sensor dropouts/flatlines/spikes and repair via Stage 1 DAE or spatial IDW."""
         if not raw_rows:
             return [], []
 
         keys = [str(r.get("station_id") or r.get("station_name") or "") for r in raw_rows]
-        hist_df = self._ttl_cache.get_recent_station_history(keys, hours=18)
+        hist_df = self._ttl_cache.get_recent_station_history(keys, hours=24)
         stuck_keys: set[str] = set()
         if not hist_df.empty:
             for st_k, grp in hist_df.groupby("station_key"):
                 vals = pd.to_numeric(grp["pm2_5"], errors="coerce").to_numpy(dtype=np.float64)
                 if len(vals) >= 6 and np.any(detect_physical_faults(vals)[-2:]):
                     stuck_keys.add(str(st_k))
+
+        dae_repairs = (
+            ctx.repair_live_stations_with_dae(raw_rows, hist_df, past_winds or [], target_ts)
+            if (ctx is not None and target_ts is not None)
+            else None
+        )
 
         lats = np.array([float(r["latitude"]) for r in raw_rows], dtype=np.float64)
         lons = np.array([float(r["longitude"]) for r in raw_rows], dtype=np.float64)
@@ -800,24 +1170,38 @@ class AirshedEngine:
         x_km, y_km = latlon_to_local_km(lats, lons, ref_lat=ref_lat, ref_lon=ref_lon)
 
         valid_idx = np.where(valid_mask)[0]
-        if len(valid_idx) == 0:
+        if len(valid_idx) == 0 and not dae_repairs:
             return [], []
 
         for i, row in enumerate(raw_rows):
-            d2 = (x_km[valid_idx] - x_km[i]) ** 2 + (y_km[valid_idx] - y_km[i]) ** 2
-            local_vals = vals[valid_idx]
-            near = d2 <= 45.0**2
-            local_med = float(np.median(local_vals[near])) if np.any(near) else float(np.median(local_vals))
+            if len(valid_idx) > 0:
+                d2 = (x_km[valid_idx] - x_km[i]) ** 2 + (y_km[valid_idx] - y_km[i]) ** 2
+                local_vals = vals[valid_idx]
+                near = d2 <= 45.0**2
+                local_med = float(np.median(local_vals[near])) if np.any(near) else float(np.median(local_vals))
+                is_spike = bool(valid_mask[i] and vals[i] > max(140.0, local_med * 3.5))
+            else:
+                d2 = np.array([], dtype=np.float64)
+                local_vals = np.array([], dtype=np.float64)
+                is_spike = False
 
-            is_spike = bool(valid_mask[i] and vals[i] > max(140.0, local_med * 3.5))
             needs_fix = (not valid_mask[i]) or is_spike
+            dae_entry = dae_repairs.get(keys[i]) if dae_repairs else None
 
-            if needs_fix:
+            if dae_entry is not None and (needs_fix or dae_entry[1]):
+                pm_val = dae_entry[0]
+                needs_fix = True
+            elif needs_fix and len(valid_idx) > 0:
                 weights = 1.0 / np.maximum(d2, 0.5)
                 pm_val = float(np.sum(weights * local_vals) / np.sum(weights))
-                repaired_ids.append(keys[i])
-            else:
+            elif valid_mask[i]:
                 pm_val = float(vals[i])
+            else:
+                pm_val = 35.0
+                needs_fix = True
+
+            if needs_fix:
+                repaired_ids.append(keys[i])
 
             item = dict(row)
             item["pm2_5_repaired"] = round(pm_val, 2)
@@ -825,6 +1209,81 @@ class AirshedEngine:
             cleaned_rows.append(item)
 
         return cleaned_rows, repaired_ids
+
+    def _build_live_window_df(
+        self,
+        raw_sub: list[dict[str, Any]],
+        cleaned_target: list[dict[str, Any]],
+        past_winds: list[dict[str, Any]],
+        w_idx: int,
+        cams_aq: list[dict[str, Any]],
+        c_reg_target: float,
+        default_no2: float,
+        default_so2: float,
+        target_ts: pd.Timestamp,
+    ) -> pd.DataFrame:
+        """Assemble trailing multi-hour (up to 6 strided frames) window for Stage 3 Bayesian MAP."""
+        if not past_winds or not cleaned_target:
+            return pd.DataFrame(
+                [
+                    {
+                        "timestamp_utc": target_ts,
+                        "station_id": str(r.get("station_id") or r.get("station_name")),
+                        "latitude": float(r["latitude"]),
+                        "longitude": float(r["longitude"]),
+                        "u_wind": float(past_winds[w_idx]["u_wind"]) if past_winds else 1.5,
+                        "v_wind": float(past_winds[w_idx]["v_wind"]) if past_winds else -0.8,
+                        "pblh_filled": float(past_winds[w_idx]["pblh_m"]) if past_winds else 520.0,
+                        "pm2_5_cleaned": float(r["pm2_5_repaired"]),
+                        "c_regional_pred": c_reg_target,
+                        "no2": r.get("no2") if r.get("no2") is not None else default_no2,
+                        "so2": r.get("so2") if r.get("so2") is not None else default_so2,
+                    }
+                    for r in cleaned_target
+                ]
+            )
+
+        base_cams_pm = (
+            max(float(cams_aq[min(w_idx, len(cams_aq) - 1)]["pm2_5"]), 5.0)
+            if cams_aq
+            else 25.0
+        )
+        frame_indices = sorted({max(0, w_idx - off) for off in (10, 8, 6, 4, 2, 0)})
+        rows: list[dict[str, Any]] = []
+        for k_idx in frame_indices:
+            w_k = past_winds[k_idx]
+            f_ts = pd.to_datetime(w_k["timestamp_utc"], utc=True)
+            if k_idx == w_idx:
+                frame_cleaned = cleaned_target
+                c_reg_f = c_reg_target
+            else:
+                cams_scale = 1.0
+                if cams_aq and k_idx < len(cams_aq):
+                    cams_scale = float(np.clip(float(cams_aq[k_idx]["pm2_5"]) / base_cams_pm, 0.55, 1.75))
+                snap_rows = self._apply_history_snapshot(raw_sub, f_ts, scale_fallback=cams_scale)
+                frame_cleaned, _ = self._detect_and_repair_stations(snap_rows)
+                c_reg_f = float(np.clip(c_reg_target * (0.3 + 0.7 * cams_scale), 4.0, 220.0))
+
+            u_f = float(w_k["u_wind"])
+            v_f = float(w_k["v_wind"])
+            pb_f = float(w_k["pblh_m"])
+            for r in frame_cleaned:
+                rows.append(
+                    {
+                        "timestamp_utc": f_ts,
+                        "station_id": str(r.get("station_id") or r.get("station_name")),
+                        "latitude": float(r["latitude"]),
+                        "longitude": float(r["longitude"]),
+                        "u_wind": u_f,
+                        "v_wind": v_f,
+                        "pblh_filled": pb_f,
+                        "pm2_5_cleaned": float(r["pm2_5_repaired"]),
+                        "c_regional_pred": c_reg_f,
+                        "no2": r.get("no2") if r.get("no2") is not None else default_no2,
+                        "so2": r.get("so2") if r.get("so2") is not None else default_so2,
+                    }
+                )
+        return pd.DataFrame(rows)
 
     async def _acquire_all_india_stations(self, mode: str) -> list[dict[str, Any]]:
         cached = self._ttl_cache.get("cpcb_live:all_india")
@@ -848,25 +1307,29 @@ class AirshedEngine:
     async def _acquire_point_env(
         self, lat: float, lon: float, mode: str
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        w_key = f"openmeteo_past_winds:{lat:.2f}:{lon:.2f}:1"
-        aq_key = f"openmeteo_aq:{lat:.2f}:{lon:.2f}:1"
-        cached_w = self._ttl_cache.get(w_key)
-        cached_aq = self._ttl_cache.get(aq_key)
-        if cached_w is not None and cached_aq is not None:
-            return cached_w, cached_aq
+        for days_try in (2, 1):
+            w_key = f"openmeteo_past_winds:{lat:.2f}:{lon:.2f}:{days_try}"
+            aq_key = f"openmeteo_aq:{lat:.2f}:{lon:.2f}:{days_try}"
+            cached_w = self._ttl_cache.get(w_key)
+            cached_aq = self._ttl_cache.get(aq_key)
+            if cached_w is not None and cached_aq is not None:
+                return cached_w, cached_aq
         if mode == "auto":
             return [], []
         try:
             w_res, aq_res = await asyncio.wait_for(
                 asyncio.gather(
-                    fetch_openmeteo_past_winds(lat, lon, past_days=1, cache=self._ttl_cache),
-                    fetch_openmeteo_air_quality(lat, lon, past_days=1, cache=self._ttl_cache),
+                    fetch_openmeteo_past_winds(lat, lon, past_days=2, cache=self._ttl_cache),
+                    fetch_openmeteo_air_quality(lat, lon, past_days=2, cache=self._ttl_cache),
                 ),
                 timeout=6.0,
             )
             return w_res, aq_res
         except (httpx.HTTPError, TimeoutError, json.JSONDecodeError, OSError):
-            return cached_w or [], cached_aq or []
+            return (
+                self._ttl_cache.get(f"openmeteo_past_winds:{lat:.2f}:{lon:.2f}:1") or [],
+                self._ttl_cache.get(f"openmeteo_aq:{lat:.2f}:{lon:.2f}:1") or [],
+            )
 
     def _attribute_from_city_window(
         self,
@@ -1040,6 +1503,7 @@ class AirshedEngine:
             h_slice = past_winds[max(0, w_idx - 11) : w_idx + 1]
             wind_history_uv = [(float(r["u_wind"]), float(r["v_wind"])) for r in h_slice]
         else:
+            w_idx = 0
             u_ms, v_ms, wind_spd, pblh_m = 1.6, -0.9, 1.84, 520.0
             target_ts = pd.Timestamp.now(UTC).floor("h") - pd.Timedelta(hours=hours_ago)
             wind_history_uv = None
@@ -1056,7 +1520,7 @@ class AirshedEngine:
         else:
             cams_pm, cams_dust, cams_no2, cams_so2, diurnal_scale = 38.0, 8.0, 18.0, 8.0, 1.0
 
-        # Pick nearest CPCB stations within 250 km (minimum 3 nearest across India)
+        # Pick nearest CPCB stations within 220 km (minimum 4 nearest across India)
         dx_s, dy_s = latlon_to_local_km(
             np.array([float(r["latitude"]) for r in all_india], dtype=np.float64),
             np.array([float(r["longitude"]) for r in all_india], dtype=np.float64),
@@ -1069,7 +1533,12 @@ class AirshedEngine:
         pick_idx = order_s[: min(6, len(all_india))] if len(near_sorted) < 4 else near_sorted[:28]
 
         raw_sub = [all_india[int(i)] for i in pick_idx]
-        cleaned_sub, repaired_ids = self._detect_and_repair_stations(raw_sub)
+        target_raw_sub = (
+            self._apply_history_snapshot(raw_sub, target_ts, scale_fallback=diurnal_scale)
+            if hours_ago > 0
+            else raw_sub
+        )
+        cleaned_sub, repaired_ids = self._detect_and_repair_stations(target_raw_sub)
 
         closest_station = raw_sub[0] if raw_sub else {}
         nearest_city = str(closest_station.get("city") or closest_station.get("state") or "India").strip()
@@ -1081,7 +1550,7 @@ class AirshedEngine:
                 break
 
         # Build CAMS-informed synthetic urban grid + auto-calibrate to local station excess
-        pm_obs_list = [float(r["pm2_5_repaired"]) * diurnal_scale for r in cleaned_sub]
+        pm_obs_list = [float(r["pm2_5_repaired"]) for r in cleaned_sub]
         med_obs = float(np.median(pm_obs_list)) if pm_obs_list else cams_pm
         q20_obs = float(np.percentile(pm_obs_list, 20)) if pm_obs_list else cams_pm * 0.7
         reg_raw = (
@@ -1140,23 +1609,16 @@ class AirshedEngine:
             nat_disp.kernel_calibration = float(np.clip(delta_loc_target / mean_d_loc, 0.25, 35.0))
         nat_assimilator = BayesianMAPAssimilator(nat_disp, sigma_obs=max(4.5, 0.08 * med_obs))
 
-        win_df = pd.DataFrame(
-            [
-                {
-                    "timestamp_utc": target_ts,
-                    "station_id": str(r.get("station_id") or r.get("station_name")),
-                    "latitude": float(r["latitude"]),
-                    "longitude": float(r["longitude"]),
-                    "u_wind": u_ms,
-                    "v_wind": v_ms,
-                    "pblh_filled": pblh_m,
-                    "pm2_5_cleaned": float(r["pm2_5_repaired"]) * diurnal_scale,
-                    "c_regional_pred": c_reg_prior,
-                    "no2": r.get("no2") if r.get("no2") is not None else cams_no2,
-                    "so2": r.get("so2") if r.get("so2") is not None else cams_so2,
-                }
-                for r in cleaned_sub
-            ]
+        win_df = self._build_live_window_df(
+            raw_sub=raw_sub,
+            cleaned_target=cleaned_sub,
+            past_winds=past_winds,
+            w_idx=w_idx,
+            cams_aq=cams_aq,
+            c_reg_target=c_reg_prior,
+            default_no2=cams_no2,
+            default_so2=cams_so2,
+            target_ts=target_ts,
         )
 
         res = nat_assimilator.attribute_point(
@@ -1322,10 +1784,10 @@ class AirshedEngine:
                 for r in all_india
                 if ctx.cfg.cpcb_city_query in str(r.get("city", "")).lower()
             ]
-            cleaned_city, repaired_ids = self._detect_and_repair_stations(city_raw)
-            if len(cleaned_city) >= 2 and past_winds:
+            if len(city_raw) >= 2 and past_winds:
                 w_idx = max(0, len(past_winds) - 1 - hours_ago)
                 w_cur = past_winds[w_idx]
+                target_ts = pd.to_datetime(w_cur["timestamp_utc"], utc=True)
                 h_slice = past_winds[max(0, w_idx - 11) : w_idx + 1]
                 wind_hist_uv = [(float(r["u_wind"]), float(r["v_wind"])) for r in h_slice]
 
@@ -1340,66 +1802,73 @@ class AirshedEngine:
                         )
                     )
 
-                pm_vals = [float(r["pm2_5_repaired"]) * diurnal_scale for r in cleaned_city]
-                q15 = float(np.percentile(pm_vals, 15))
-                all_df = pd.DataFrame(all_india)
-                outer_vals: list[float] = []
-                if not all_df.empty and {"latitude", "longitude", "pm2_5"}.issubset(all_df.columns):
-                    in_ring = bbox_mask(ctx.cfg.upwind_bbox, all_df) & ~bbox_mask(ctx.cfg.city_bbox, all_df)
-                    sub_out = pd.to_numeric(all_df.loc[in_ring, "pm2_5"], errors="coerce")
-                    outer_vals = [
-                        float(v) * diurnal_scale for v in sub_out if np.isfinite(v) and 1.0 <= v <= 600.0
-                    ]
-
-                c_obs = 0.65 * q15 + 0.35 * float(np.median(outer_vals)) if outer_vals else 0.85 * q15
-                hist_last = ctx.recent_panel[
-                    ctx.recent_panel["timestamp_utc"] == ctx.available_timestamps[-1]
-                ]
-                hist_reg = float(hist_last["c_regional_pred"].mean()) if not hist_last.empty else c_obs
-                c_reg_live = float(np.clip(0.75 * c_obs + 0.25 * hist_reg, 4.0, 220.0))
-
-                target_ts = pd.to_datetime(w_cur["timestamp_utc"], utc=True)
-                win_df = pd.DataFrame(
-                    [
-                        {
-                            "timestamp_utc": target_ts,
-                            "station_id": str(r.get("station_id") or r.get("station_name")),
-                            "latitude": float(r["latitude"]),
-                            "longitude": float(r["longitude"]),
-                            "u_wind": float(w_cur["u_wind"]),
-                            "v_wind": float(w_cur["v_wind"]),
-                            "pblh_filled": float(w_cur["pblh_m"]),
-                            "pm2_5_cleaned": float(r["pm2_5_repaired"]) * diurnal_scale,
-                            "c_regional_pred": c_reg_live,
-                            "no2": r.get("no2"),
-                            "so2": r.get("so2"),
-                        }
-                        for r in cleaned_city
-                    ]
+                target_raw_city = (
+                    self._apply_history_snapshot(city_raw, target_ts, scale_fallback=diurnal_scale)
+                    if hours_ago > 0
+                    else city_raw
                 )
-                live_meteo = {
-                    "u_wind": float(w_cur["u_wind"]),
-                    "v_wind": float(w_cur["v_wind"]),
-                    "wind_speed_10m": float(w_cur["wind_speed_10m"]),
-                    "pblh_filled": float(w_cur["pblh_m"]),
-                    "temperature_2m": float(w_cur.get("temperature_2m", 26.0)),
-                    "relative_humidity_2m": float(w_cur.get("relative_humidity_2m", 60.0)),
-                    "precipitation": float(w_cur.get("precipitation", 0.0)),
-                    "c_regional_pred": c_reg_live,
-                }
-                return self._attribute_from_city_window(
-                    ctx,
-                    lat,
-                    lon,
-                    win_df,
-                    live_meteo,
-                    target_ts,
-                    wind_hist_uv,
-                    "live",
-                    hours_ago,
-                    len(repaired_ids),
-                    t0,
+                cleaned_city, repaired_ids = self._detect_and_repair_stations(
+                    target_raw_city, ctx=ctx, past_winds=past_winds, target_ts=target_ts
                 )
+                if len(cleaned_city) >= 2:
+                    pm_vals = [float(r["pm2_5_repaired"]) for r in cleaned_city]
+                    q15 = float(np.percentile(pm_vals, 15))
+                    all_df = pd.DataFrame(all_india)
+                    outer_vals: list[float] = []
+                    if not all_df.empty and {"latitude", "longitude", "pm2_5"}.issubset(all_df.columns):
+                        in_ring = bbox_mask(ctx.cfg.upwind_bbox, all_df) & ~bbox_mask(ctx.cfg.city_bbox, all_df)
+                        sub_out = pd.to_numeric(all_df.loc[in_ring, "pm2_5"], errors="coerce")
+                        outer_vals = [
+                            float(v) * diurnal_scale for v in sub_out if np.isfinite(v) and 1.0 <= v <= 600.0
+                        ]
+
+                    c_obs = 0.65 * q15 + 0.35 * float(np.median(outer_vals)) if outer_vals else 0.85 * q15
+                    hist_last = ctx.recent_panel[
+                        ctx.recent_panel["timestamp_utc"] == ctx.available_timestamps[-1]
+                    ]
+                    hist_reg = float(hist_last["c_regional_pred"].mean()) if not hist_last.empty else c_obs
+                    c_obs_anchor = float(np.clip(0.8 * c_obs + 0.2 * hist_reg, 4.0, 220.0))
+                    c_reg_live = ctx.predict_live_regional_stage2(
+                        past_winds=past_winds,
+                        cleaned_city=cleaned_city,
+                        c_reg_obs=c_obs_anchor,
+                        target_ts=target_ts,
+                    )
+
+                    win_df = self._build_live_window_df(
+                        raw_sub=city_raw,
+                        cleaned_target=cleaned_city,
+                        past_winds=past_winds,
+                        w_idx=w_idx,
+                        cams_aq=cams_aq,
+                        c_reg_target=c_reg_live,
+                        default_no2=22.0,
+                        default_so2=8.0,
+                        target_ts=target_ts,
+                    )
+                    live_meteo = {
+                        "u_wind": float(w_cur["u_wind"]),
+                        "v_wind": float(w_cur["v_wind"]),
+                        "wind_speed_10m": float(w_cur["wind_speed_10m"]),
+                        "pblh_filled": float(w_cur["pblh_m"]),
+                        "temperature_2m": float(w_cur.get("temperature_2m", 26.0)),
+                        "relative_humidity_2m": float(w_cur.get("relative_humidity_2m", 60.0)),
+                        "precipitation": float(w_cur.get("precipitation", 0.0)),
+                        "c_regional_pred": c_reg_live,
+                    }
+                    return self._attribute_from_city_window(
+                        ctx,
+                        lat,
+                        lon,
+                        win_df,
+                        live_meteo,
+                        target_ts,
+                        wind_hist_uv,
+                        "live",
+                        hours_ago,
+                        len(repaired_ids),
+                        t0,
+                    )
 
         # Fallback historical archive window (honoring hours_ago when timestamp is absent)
         if timestamp_utc:
@@ -1460,7 +1929,6 @@ class AirshedEngine:
         else:
             if scope_slug is None and city is None:
                 all_in = self._ttl_cache.get("cpcb_live:all_india") or _parse_local_cpcb_snapshot()
-                days_req = 1
                 hours_ago_req = 0
                 if timestamp_utc:
                     ts_req_dt = pd.to_datetime(timestamp_utc, utc=True).floor("h")
@@ -1468,9 +1936,16 @@ class AirshedEngine:
                         0,
                         min(72, round((pd.Timestamp.now(UTC).floor("h") - ts_req_dt).total_seconds() / 3600.0)),
                     )
-                    days_req = 3 if hours_ago_req > 18 else 1
-                pw = self._ttl_cache.get(f"openmeteo_past_winds:{lat:.2f}:{lon:.2f}:{days_req}") or []
-                aq = self._ttl_cache.get(f"openmeteo_aq:{lat:.2f}:{lon:.2f}:{days_req}") or []
+                pw = (
+                    self._ttl_cache.get(f"openmeteo_past_winds:{lat:.2f}:{lon:.2f}:2")
+                    or self._ttl_cache.get(f"openmeteo_past_winds:{lat:.2f}:{lon:.2f}:1")
+                    or []
+                )
+                aq = (
+                    self._ttl_cache.get(f"openmeteo_aq:{lat:.2f}:{lon:.2f}:2")
+                    or self._ttl_cache.get(f"openmeteo_aq:{lat:.2f}:{lon:.2f}:1")
+                    or []
+                )
                 self._attribute_national(lat, lon, all_in, pw, aq, hours_ago_req, "live", t0)
                 cached = self._get_cov_cache(lat, lon, "__latest__", scope_slug="national")
                 assert cached is not None
@@ -1556,20 +2031,75 @@ class AirshedEngine:
                     city_label,
                 )
 
-        scenario = simulate_policy_scenario(baseline_ug, multipliers)
+        has_policy = any(abs(float(multipliers.get(g, 1.0)) - 1.0) > 1e-4 for g in POLICY_GROUPS)
+        surr_overrides: dict[str, float] | None = None
+        if has_policy:
+            sim_ctx = (
+                self.get_city_context(city)
+                if city
+                else (self.resolve_city_for_point(lat, lon) if scope_slug and scope_slug != "national" else None)
+            )
+            if sim_ctx is not None and sim_ctx.surrogate is not None and _meteo:
+                feat_base = sim_ctx.build_surrogate_feature_row(lat, lon, _meteo, target_ts)
+                feat_mod = dict(feat_base)
+                m_tr = float(min(max(multipliers.get("transport", 1.0), 0.0), 2.0))
+                m_ind = float(min(max(multipliers.get("industry", 1.0), 0.0), 2.0))
+                m_dst = float(min(max(multipliers.get("dust", 1.0), 0.0), 2.0))
+                m_wst = float(min(max(multipliers.get("waste", 1.0), 0.0), 2.0))
+                m_reg = float(min(max(multipliers.get("regional", 1.0), 0.0), 2.0))
+                feat_mod["prior_3km_road"] = feat_base["prior_3km_road"] * m_tr
+                feat_mod["prior_3km_ind"] = feat_base["prior_3km_ind"] * m_ind
+                feat_mod["prior_3km_dust"] = feat_base["prior_3km_dust"] * m_dst
+                feat_mod["prior_3km_waste"] = feat_base["prior_3km_waste"] * m_wst
+                local_base = sum(max(0.0, float(baseline_ug.get(g, 0.0))) for g in POLICY_GROUPS if g != "regional")
+                local_scaled = sum(
+                    max(0.0, float(baseline_ug.get(g, 0.0))) * float(min(max(multipliers.get(g, 1.0), 0.0), 2.0))
+                    for g in POLICY_GROUPS
+                    if g != "regional"
+                )
+                loc_ratio = local_scaled / local_base if local_base > 0.25 else 1.0
+                feat_mod["prior_cell_pm25"] = feat_base["prior_cell_pm25"] * loc_ratio
+                feat_mod["prior_3km_pm25"] = feat_base["prior_3km_pm25"] * loc_ratio
+                feat_mod["upwind_3km_pm25"] = feat_base["upwind_3km_pm25"] * loc_ratio
+                feat_mod["c_regional_pred"] = feat_base["c_regional_pred"] * m_reg
+                pred_b, _ = sim_ctx.surrogate.predict_single(feat_base)
+                pred_m, _ = sim_ctx.surrogate.predict_single(feat_mod)
+                surr_overrides = {}
+                for grp in POLICY_GROUPS:
+                    b_val = max(0.0, float(baseline_ug.get(grp, 0.0)))
+                    mult_g = float(min(max(multipliers.get(grp, 1.0), 0.0), 2.0))
+                    if mult_g == 0.0 or b_val == 0.0:
+                        surr_overrides[grp] = 0.0
+                        continue
+                    s_ratio = float(pred_m[grp]) / max(float(pred_b[grp]), 0.25)
+                    blended = 0.72 * (b_val * mult_g) + 0.28 * (b_val * s_ratio)
+                    if mult_g < 1.0:
+                        blended = min(b_val, max(0.0, blended))
+                    elif mult_g > 1.0:
+                        blended = max(b_val, min(b_val * 2.0, blended))
+                    surr_overrides[grp] = blended
+
+        scenario = simulate_policy_scenario(
+            baseline_ug,
+            multipliers,
+            secondary_coupling=0.14 if has_policy else 0.0,
+            surrogate_sector_overrides=surr_overrides,
+        )
 
         scaled_d_12 = d_query_12.copy()
         for grp, idxs in _GROUP_TO_UE_INDICES.items():
-            mult = float(min(max(multipliers.get(grp, 1.0), 0.0), 2.0))
+            b_v = max(float(baseline_ug.get(grp, 0.0)), 1e-6)
+            eff_mult = scenario.simulated_sectors_ug.get(grp, 0.0) / b_v if baseline_ug.get(grp, 0.0) > 1e-6 else float(min(max(multipliers.get(grp, 1.0), 0.0), 2.0))
             for idx in idxs:
-                scaled_d_12[idx] *= mult
-        reg_mult = float(min(max(multipliers.get("regional", 1.0), 0.0), 2.0))
+                scaled_d_12[idx] *= eff_mult
+        reg_base_v = max(float(baseline_ug.get("regional", 0.0)), 1e-6)
+        reg_eff_mult = scenario.simulated_sectors_ug.get("regional", 0.0) / reg_base_v if baseline_ug.get("regional", 0.0) > 1e-6 else float(min(max(multipliers.get("regional", 1.0), 0.0), 2.0))
 
         error_bands = compute_sankey_error_bands(
             scenario.simulated_sectors_ug,
             cov_alpha=cov_alpha,
             sector_d_12=scaled_d_12,
-            c_regional_prior=c_reg_prior * reg_mult,
+            c_regional_prior=c_reg_prior * reg_eff_mult,
         )
         sankey_nodes, sankey_links = build_sankey_graph(
             scenario.simulated_sectors_ug, error_bands, shap_drivers, species_fracs
@@ -1594,6 +2124,7 @@ class AirshedEngine:
             "sankey_nodes": sankey_nodes,
             "sankey_links": sankey_links,
             "inference_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "model_mode": scenario.model_mode,
         }
 
     def health(self, city: str | None = None) -> dict[str, Any]:
@@ -1651,6 +2182,8 @@ class AirshedEngine:
             "live_cache_enabled": True,
             "artifacts_loaded": {
                 "airshed_grid": not ctx.grid_df.empty,
+                "stage1_dae": ctx.has_stage1_dae,
+                "stage2_regional": ctx.has_stage2_regional,
                 "stage3_params": ctx.has_stage3,
                 "stage4_surrogate": ctx.surrogate is not None,
                 "stage5_shap": ctx.shap_explainer is not None,
@@ -1661,7 +2194,7 @@ class AirshedEngine:
             "firms_fires": fires,
         }
 
-    async def india_overview(self, force_refresh: bool = False) -> dict[str, Any]:
+    async def india_overview(self, force_refresh: bool = False, hours_ago: int = 0) -> dict[str, Any]:
         """Return All-India live CPCB (~573), repaired flags, CAMS grid, wind grid, & FIRMS."""
         raw_stations: list[dict[str, Any]] = []
         if not force_refresh:
@@ -1681,6 +2214,45 @@ class AirshedEngine:
                 if raw_stations:
                     self._ttl_cache.set("cpcb_live:all_india", raw_stations)
 
+        env_grid = self._ttl_cache.get("india_env_grid:6x6")
+        if env_grid is None and force_refresh:
+            try:
+                env_grid = await asyncio.wait_for(
+                    fetch_india_wind_and_cams_grid(cache=self._ttl_cache, force_refresh=True),
+                    timeout=6.0,
+                )
+            except (httpx.HTTPError, TimeoutError, json.JSONDecodeError, OSError):
+                env_grid = None
+
+        wind_grid_out = (env_grid or {}).get("wind_grid", {})
+        cams_points_out = (env_grid or {}).get("cams_points", [])
+        history_frames = (env_grid or {}).get("history") or []
+        nat_cams_scale = 1.0
+        target_ts_dt = pd.Timestamp.now(UTC).floor("h") - pd.Timedelta(hours=hours_ago)
+
+        if history_frames:
+            f_idx = max(0, len(history_frames) - 1 - hours_ago)
+            frame = history_frames[f_idx]
+            last_f = history_frames[-1]
+            if frame.get("timestamp_utc"):
+                target_ts_dt = pd.to_datetime(frame["timestamp_utc"], utc=True)
+            lats_g = wind_grid_out.get("lats", [])
+            lons_g = wind_grid_out.get("lons", [])
+            if frame.get("u") and frame.get("v"):
+                wind_grid_out = {"lats": lats_g, "lons": lons_g, "u": frame["u"], "v": frame["v"]}
+            if frame.get("pm2_5") and lats_g and lons_g:
+                pt_lats = [la for la in lats_g for _ in lons_g]
+                pt_lons = [lo for _ in lats_g for lo in lons_g]
+                f_dus = frame.get("dust") or [4.0] * len(frame["pm2_5"])
+                cams_points_out = [
+                    {"lat": la, "lon": lo, "pm2_5": pm_v, "dust": du_v}
+                    for la, lo, pm_v, du_v in zip(pt_lats, pt_lons, frame["pm2_5"], f_dus)
+                ]
+            if hours_ago > 0 and frame.get("pm2_5") and last_f.get("pm2_5"):
+                nat_cams_scale = float(
+                    np.clip(np.mean(frame["pm2_5"]) / max(float(np.mean(last_f["pm2_5"])), 5.0), 0.55, 1.75)
+                )
+
         india_raw = [
             s
             for s in raw_stations
@@ -1689,6 +2261,8 @@ class AirshedEngine:
             and 6.5 <= float(s["latitude"]) <= 37.5
             and 68.0 <= float(s["longitude"]) <= 97.5
         ]
+        if hours_ago > 0:
+            india_raw = self._apply_history_snapshot(india_raw, target_ts_dt, scale_fallback=nat_cams_scale)
         cleaned_all, repaired_ids = self._detect_and_repair_stations(india_raw)
 
         stations_out: list[dict[str, Any]] = []
@@ -1756,25 +2330,15 @@ class AirshedEngine:
         ct_df, firms_df = self._get_india_tables()
         pts_list: list[dict[str, Any]] = []
         if not ct_df.empty:
-            pt_sub = ct_df[ct_df["sourceType"] == "point-source"].head(260)
+            pt_sub = ct_df[ct_df["sourceType"] == "point-source"].head(900)
             pts_list = pt_sub[
                 ["id", "name", "sector", "subsector", "longitude", "latitude", "emissions_tpy"]
             ].to_dict(orient="records")
 
         fires_list: list[dict[str, Any]] = []
         if not firms_df.empty:
-            f_sub = firms_df.sort_values("frp", ascending=False).head(350)
+            f_sub = firms_df.sort_values("frp", ascending=False).head(500)
             fires_list = f_sub[["latitude", "longitude", "frp", "acq_date"]].to_dict(orient="records")
-
-        env_grid = self._ttl_cache.get("india_env_grid:6x6")
-        if env_grid is None and force_refresh:
-            try:
-                env_grid = await asyncio.wait_for(
-                    fetch_india_wind_and_cams_grid(cache=self._ttl_cache, force_refresh=True),
-                    timeout=6.0,
-                )
-            except (httpx.HTTPError, TimeoutError, json.JSONDecodeError, OSError):
-                env_grid = None
 
         return {
             "status": "ok",
@@ -1783,12 +2347,13 @@ class AirshedEngine:
                 "All-India always-live feed (0 API keys): CPCB All-India RSS + "
                 "Open-Meteo CAMS Air Quality + NASA FIRMS VIIRS 7d + Climate TRACE"
             ),
+            "hours_ago": hours_ago,
             "total_stations": len(stations_out),
             "total_cities": len(distinct_cities),
-            "data_freshness_utc": max(timestamps) if timestamps else None,
+            "data_freshness_utc": target_ts_dt.isoformat() if hours_ago > 0 else (max(timestamps) if timestamps else None),
             "repaired_station_ids": repaired_ids[:60],
-            "wind_grid": (env_grid or {}).get("wind_grid", {}),
-            "cams_points": (env_grid or {}).get("cams_points", []),
+            "wind_grid": wind_grid_out,
+            "cams_points": cams_points_out,
             "cities": cities_summary,
             "stations": stations_out,
             "point_sources": pts_list,

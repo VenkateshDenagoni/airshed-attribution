@@ -103,6 +103,7 @@ class SimulateResponse(BaseModel):
     sankey_nodes: list[SankeyNode]
     sankey_links: list[SankeyLink]
     inference_ms: float
+    model_mode: str = "linear"
 
 
 class HealthResponse(BaseModel):
@@ -129,6 +130,7 @@ class IndiaOverviewResponse(BaseModel):
     status: str
     api_key_required: bool
     source_note: str
+    hours_ago: int = 0
     total_stations: int
     total_cities: int
     data_freshness_utc: str | None = None

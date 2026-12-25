@@ -35,6 +35,14 @@ def _classify_regime(df: pd.DataFrame) -> pd.Series:
     )
 
 
+def _osm_feat_mat(d: pd.DataFrame) -> np.ndarray:
+    road_proxy = np.log1p(d["prior_3km_road"].to_numpy(dtype=np.float64))
+    inv_ws = 1.0 / np.maximum(d["wind_speed_10m"].to_numpy(dtype=np.float64), 0.6)
+    hr_sin = d["hour_sin"].to_numpy(dtype=np.float64)
+    hr_cos = d["hour_cos"].to_numpy(dtype=np.float64)
+    return np.column_stack([np.ones(len(d)), road_proxy, inv_ws, hr_sin, hr_cos])
+
+
 def _naive_osm_road_wind_predict(
     train_df: pd.DataFrame,
     test_df: pd.DataFrame,
@@ -43,17 +51,9 @@ def _naive_osm_road_wind_predict(
     raw_col = "pm2_5_raw" if "pm2_5_raw" in train_df.columns else "pm2_5_cleaned"
     tr_y = pd.to_numeric(train_df[raw_col], errors="coerce").to_numpy(dtype=np.float64)
     valid = np.isfinite(tr_y)
-
-    def feat_mat(d: pd.DataFrame) -> np.ndarray:
-        road_proxy = np.log1p(d["prior_3km_road"].to_numpy(dtype=np.float64))
-        inv_ws = 1.0 / np.maximum(d["wind_speed_10m"].to_numpy(dtype=np.float64), 0.6)
-        hr_sin = d["hour_sin"].to_numpy(dtype=np.float64)
-        hr_cos = d["hour_cos"].to_numpy(dtype=np.float64)
-        return np.column_stack([np.ones(len(d)), road_proxy, inv_ws, hr_sin, hr_cos])
-
-    X_tr = feat_mat(train_df)[valid]
+    X_tr = _osm_feat_mat(train_df)[valid]
     beta, *_ = np.linalg.lstsq(X_tr, tr_y[valid], rcond=None)
-    raw_pred = feat_mat(test_df) @ beta
+    raw_pred = _osm_feat_mat(test_df) @ beta
     return np.clip(raw_pred, 2.0, 400.0)
 
 
@@ -153,22 +153,35 @@ def run_ablation_benchmarks(
 
     stations = np.asarray(sorted(s2["station_id"].unique().tolist()))
     records: list[dict[str, object]] = []
-    # Fit naive OSM baseline strictly on earlier training slice (prior to recent 8,500 hours)
+    # Fit naive OSM baseline strictly on earlier training slice via sufficient statistics (X^T X, X^T y)
     naive_train_df = s2[s2["timestamp_utc"] < ts_all[recent_start]]
+    raw_col = "pm2_5_raw" if "pm2_5_raw" in naive_train_df.columns else "pm2_5_cleaned"
+    tr_y_all = pd.to_numeric(naive_train_df[raw_col], errors="coerce").to_numpy(dtype=np.float64)
+    valid_all = np.isfinite(tr_y_all)
+    X_all_osm = _osm_feat_mat(naive_train_df)[valid_all]
+    y_all_osm = tr_y_all[valid_all]
+    st_all_osm = naive_train_df["station_id"].to_numpy()[valid_all]
+    total_xtx = X_all_osm.T @ X_all_osm
+    total_xty = X_all_osm.T @ y_all_osm
 
     for _, _, held_out in leave_one_station_out_splits(stations):
-        naive_tr_station = naive_train_df[naive_train_df["station_id"] != held_out]
+        m_ho = st_all_osm == held_out
+        xtx_tr = total_xtx - (X_all_osm[m_ho].T @ X_all_osm[m_ho] if np.any(m_ho) else 0.0)
+        xty_tr = total_xty - (X_all_osm[m_ho].T @ y_all_osm[m_ho] if np.any(m_ho) else 0.0)
+        beta_osm = np.linalg.pinv(xtx_tr) @ xty_tr
+
         for target_ts, sub, D_all in cached_windows:
             is_tr = (sub["station_id"] != held_out).to_numpy()
             is_te = ((sub["station_id"] == held_out) & (sub["timestamp_utc"] == target_ts)).to_numpy()
             if not np.any(is_te):
                 continue
 
-            te_row = sub.loc[is_te].iloc[0]
+            te_slice = sub.loc[is_te]
+            te_row = te_slice.iloc[0]
             obs_val = float(te_row["pm2_5_cleaned"])
 
             # 1. Naive OSM-only (no priors, no DAE, no CWT, no Bayesian MAP)
-            naive_osm_pred = float(_naive_osm_road_wind_predict(naive_tr_station, sub.loc[is_te])[0])
+            naive_osm_pred = float(np.clip((_osm_feat_mat(te_slice) @ beta_osm)[0], 2.0, 400.0))
             naive_idw_pred = _naive_raw_idw_predict(sub, held_out, target_ts)
 
             # 2. Prior-only forward transport (unit prior alpha=1 + static mean regional background 20.6)

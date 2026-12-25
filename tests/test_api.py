@@ -136,13 +136,44 @@ def test_live_cache_path_and_multicity_switching(tmp_path: Path, monkeypatch) ->
                 {
                     "wind_grid": {"lats": [8.0, 34.5], "lons": [69.0, 95.0], "u": [1.5] * 4, "v": [-0.8] * 4},
                     "cams_points": [{"lat": 20.0, "lon": 78.0, "pm2_5": 40.0, "dust": 8.0}],
+                    "history": [
+                        {
+                            "timestamp_utc": (now_h - timedelta(hours=23 - k)).isoformat(),
+                            "u": [1.5] * 4,
+                            "v": [-0.8] * 4,
+                            "pm2_5": [38.0 + 0.5 * (k % 5)] * 4,
+                            "dust": [8.0] * 4,
+                        }
+                        for k in range(24)
+                    ],
                 },
             )
 
-            # All-India CPCB station cache populated cleanly
+            # Seed multi-hour SQLite history so live Stage 1 DAE & -6h timeline replay both run
+            hyd_hist_ticks = []
+            for k in range(10):
+                ts_k = (now_h - timedelta(hours=k)).isoformat()
+                for sid, pm_base in (("site_275", 46.0), ("site_294", 51.0), ("site_262", 44.0), ("site_199", 48.0)):
+                    hyd_hist_ticks.append(
+                        {
+                            "station_id": sid,
+                            "city": "Hyderabad",
+                            "timestamp_utc": ts_k,
+                            "pm2_5": pm_base + k * 0.8 if not (sid == "site_262" and k == 0) else 250.0,
+                            "pm10": 85.0,
+                            "no2": 24.0,
+                            "so2": 9.0,
+                        }
+                    )
+            engine._ttl_cache.record_live_history(hyd_hist_ticks)
+
+            # All-India CPCB station cache populated + -6h India overview timeline query
             ind_resp = client.get("/api/india")
             assert ind_resp.status_code == 200
             assert "wind_grid" in ind_resp.json()
+            ind6_resp = client.get("/api/india", params={"hours_ago": 6})
+            assert ind6_resp.status_code == 200
+            assert ind6_resp.json()["hours_ago"] == 6
 
             t0 = time.perf_counter()
             live_resp = client.get(
@@ -166,6 +197,22 @@ def test_live_cache_path_and_multicity_switching(tmp_path: Path, monkeypatch) ->
             )
             assert t6.status_code == 200
             assert t6.json()["hours_ago"] == 6
+
+            # Stage 4 surrogate coupled policy simulation on trained Hyderabad live attribution
+            hyd_sim = client.post(
+                "/api/simulate",
+                json={
+                    "lat": 17.45,
+                    "lon": 78.45,
+                    "city": "Hyderabad",
+                    "timestamp_utc": live_body["timestamp_utc"],
+                    "multipliers": {"transport": 0.5, "industry": 0.6},
+                },
+            )
+            assert hyd_sim.status_code == 200
+            hyd_s_body = hyd_sim.json()
+            assert hyd_s_body["model_mode"] == "stage4_surrogate_coupled"
+            assert hyd_s_body["simulated_pm25"] < hyd_s_body["baseline_pm25"]
 
             # Click-anywhere India: Delhi outside Hyderabad/Bengaluru 0.01 deg grids
             delhi_resp = client.get(
@@ -221,16 +268,26 @@ def test_live_cache_path_and_multicity_switching(tmp_path: Path, monkeypatch) ->
         finally:
             engine._ttl_cache = orig_cache
 
-        # Verify Bengaluru if pipeline is built
+        # Verify all additional built megacities cleanly
         h = client.get("/api/health").json()
-        if "Bengaluru" in h["trained_cities"]:
-            bh = client.get("/api/health", params={"city": "Bengaluru"})
-            assert bh.status_code == 200
-            assert bh.json()["city"] == "Bengaluru"
-            ba = client.get(
+        assert h["artifacts_loaded"]["stage1_dae"] is True
+        assert h["artifacts_loaded"]["stage2_regional"] is True
+        for c_name in h["trained_cities"]:
+            if c_name == "Hyderabad":
+                continue
+            ch = client.get("/api/health", params={"city": c_name})
+            assert ch.status_code == 200
+            ch_body = ch.json()
+            assert ch_body["city"] == c_name
+            ca = client.get(
                 "/api/attribute",
-                params={"lat": 12.97, "lon": 77.59, "city": "Bengaluru", "mode": "historical"},
+                params={
+                    "lat": ch_body["center_lat"],
+                    "lon": ch_body["center_lon"],
+                    "city": c_name,
+                    "mode": "historical",
+                },
             )
-            assert ba.status_code == 200
-            assert ba.json()["city"] == "Bengaluru"
-            assert ba.json()["mass_residual_pct"] < 5.0
+            assert ca.status_code == 200
+            assert ca.json()["city"] == c_name
+            assert ca.json()["mass_residual_pct"] < 5.0

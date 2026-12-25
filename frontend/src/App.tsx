@@ -14,6 +14,7 @@ import { AirshedMap } from "./components/AirshedMap";
 import { PolicySliders } from "./components/PolicySliders";
 import { SankeyFlow } from "./components/SankeyFlow";
 import { ShapTooltip } from "./components/ShapTooltip";
+import indiaPlacesData from "./data/indiaPlaces.json";
 
 const DEFAULT_MULTIPLIERS: Record<string, number> = {
   transport: 1.0,
@@ -26,13 +27,19 @@ const DEFAULT_MULTIPLIERS: Record<string, number> = {
   regional: 1.0,
 };
 
-const QUICK_DESTINATIONS: Array<{ label: string; lat: number; lon: number; zoom: number; cityArg?: string }> = [
+const QUICK_DESTINATIONS: Array<{
+  label: string;
+  cityKey?: string;
+  lat: number;
+  lon: number;
+  zoom: number;
+}> = [
   { label: "All India", lat: 21.8, lon: 79.0, zoom: 5 },
-  { label: "Hyderabad · 0.01°", lat: 17.45, lon: 78.45, zoom: 11, cityArg: "Hyderabad" },
-  { label: "Bengaluru · 0.01°", lat: 12.97, lon: 77.59, zoom: 11, cityArg: "Bengaluru" },
+  { label: "Hyderabad", cityKey: "hyderabad", lat: 17.45, lon: 78.45, zoom: 11 },
+  { label: "Bengaluru", cityKey: "bengaluru", lat: 12.97, lon: 77.59, zoom: 11 },
+  { label: "Kolkata", cityKey: "kolkata", lat: 22.5726, lon: 88.3639, zoom: 10 },
+  { label: "Mumbai", cityKey: "mumbai", lat: 19.076, lon: 72.8777, zoom: 10 },
   { label: "Delhi", lat: 28.6139, lon: 77.209, zoom: 10 },
-  { label: "Mumbai", lat: 19.076, lon: 72.8777, zoom: 10 },
-  { label: "Kolkata", lat: 22.5726, lon: 88.3639, zoom: 10 },
 ];
 
 function formatUtcShort(iso: string): string {
@@ -81,20 +88,71 @@ export function App() {
   const [selectedLink, setSelectedLink] = useState<SankeyLink | null>(null);
   const [isLoadingAttr, setIsLoadingAttr] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [remotePlaces, setRemotePlaces] = useState<
+    Array<{ city: string; state: string; lat: number; lon: number }>
+  >([]);
 
-  // Load All-India live stations + wind grid + CAMS points immediately and pre-cache trained cities
+  // Load All-India live stations + wind grid + CAMS points and pre-cache trained cities
   useEffect(() => {
-    fetchIndiaOverview(false)
-      .then(setIndiaOverview)
+    fetchIndiaOverview(false, 0)
+      .then((ind) => {
+        setIndiaOverview(ind);
+        for (const c of ind.cities.filter((ct) => ct.trained)) {
+          fetchHealth(c.city)
+            .then((h) => setHealthCache((prev) => ({ ...prev, [h.city.toLowerCase()]: h })))
+            .catch(() => {});
+        }
+      })
       .catch(() => {
         /* non-fatal if /api/india initially warming up */
       });
-    for (const c of ["Hyderabad", "Bengaluru"]) {
-      fetchHealth(c)
-        .then((h) => setHealthCache((prev) => ({ ...prev, [h.city.toLowerCase()]: h })))
-        .catch(() => {});
-    }
   }, []);
+
+  // Sync All-India station colors, heatmap, and wind grid smoothly across timeline scrubber hours
+  useEffect(() => {
+    const timer = window.setTimeout(
+      () => {
+        fetchIndiaOverview(false, hoursAgo)
+          .then(setIndiaOverview)
+          .catch(() => {});
+      },
+      hoursAgo === 0 ? 0 : 150
+    );
+    return () => window.clearTimeout(timer);
+  }, [hoursAgo]);
+
+  // Free Open-Meteo geocoder fallback when searching smaller Indian towns or districts (>=3 chars)
+  useEffect(() => {
+    const q = cityQuery.trim();
+    if (q.length < 3) {
+      setRemotePlaces([]);
+      return;
+    }
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      fetch(
+        `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(q)}&count=6&countryCode=IN&language=en&format=json`,
+        { signal: controller.signal }
+      )
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data: { results?: Array<{ name?: string; admin1?: string; latitude?: number; longitude?: number }> } | null) => {
+          const rows = (data?.results ?? [])
+            .filter((x) => x.name && x.latitude != null && x.longitude != null)
+            .map((x) => ({
+              city: String(x.name),
+              state: String(x.admin1 ?? ""),
+              lat: Number(x.latitude),
+              lon: Number(x.longitude),
+            }));
+          setRemotePlaces(rows);
+        })
+        .catch(() => {});
+    }, 240);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [cityQuery]);
 
   // Recompute attribution automatically whenever receptor coordinates, feed mode, or timeline change
   useEffect(() => {
@@ -152,39 +210,82 @@ export function App() {
     };
   }, [attribution?.lat, attribution?.lon, attribution?.total_pm25_ug, attribution?.timestamp_utc, coords.lat, coords.lon, multipliers]);
 
+  const trainedSet = useMemo(
+    () =>
+      new Set(
+        (indiaOverview?.cities ?? [])
+          .filter((c) => c.trained)
+          .map((c) => c.city.toLowerCase())
+      ),
+    [indiaOverview]
+  );
+
   const searchMatches = useMemo(() => {
-    if (!indiaOverview) return [];
     const q = cityQuery.trim().toLowerCase();
-    const trainedSet = new Set(
-      indiaOverview.cities.filter((c) => c.trained).map((c) => c.city.toLowerCase())
-    );
     const byCity = new Map<
       string,
       { city: string; state: string; lat: number; lon: number; aqi: number | null; count: number; trained: boolean }
     >();
 
-    for (const st of indiaOverview.stations) {
+    for (const st of indiaOverview?.stations ?? []) {
       if (q && !st.city.toLowerCase().includes(q) && !(st.state ?? "").toLowerCase().includes(q)) {
         continue;
       }
-      const cur = byCity.get(st.city) ?? {
+      const key = st.city.toLowerCase();
+      const cur = byCity.get(key) ?? {
         city: st.city,
         state: st.state ?? "",
         lat: st.latitude,
         lon: st.longitude,
         aqi: st.aqi,
         count: 0,
-        trained: trainedSet.has(st.city.toLowerCase()),
+        trained: trainedSet.has(key),
       };
       cur.count += 1;
       if (cur.aqi == null && st.aqi != null) cur.aqi = st.aqi;
-      byCity.set(st.city, cur);
+      byCity.set(key, cur);
+    }
+
+    for (const pl of indiaPlacesData as Array<{ city: string; state: string; lat: number; lon: number }>) {
+      if (q && !pl.city.toLowerCase().includes(q) && !pl.state.toLowerCase().includes(q)) {
+        continue;
+      }
+      const key = pl.city.toLowerCase();
+      if (!byCity.has(key)) {
+        byCity.set(key, {
+          city: pl.city,
+          state: pl.state,
+          lat: pl.lat,
+          lon: pl.lon,
+          aqi: null,
+          count: 0,
+          trained: trainedSet.has(key),
+        });
+      }
+    }
+
+    for (const rp of remotePlaces) {
+      if (q && !rp.city.toLowerCase().includes(q) && !rp.state.toLowerCase().includes(q)) {
+        continue;
+      }
+      const key = rp.city.toLowerCase();
+      if (!byCity.has(key)) {
+        byCity.set(key, {
+          city: rp.city,
+          state: rp.state,
+          lat: rp.lat,
+          lon: rp.lon,
+          aqi: null,
+          count: 0,
+          trained: trainedSet.has(key),
+        });
+      }
     }
 
     return Array.from(byCity.values())
       .sort((a, b) => Number(b.trained) - Number(a.trained) || b.count - a.count)
       .slice(0, 12);
-  }, [indiaOverview, cityQuery]);
+  }, [indiaOverview, cityQuery, trainedSet, remotePlaces]);
 
   const handleSelectCoord = useCallback((lat: number, lon: number, autoZoom = false) => {
     setCoords({ lat, lon });
@@ -196,7 +297,8 @@ export function App() {
 
   const handleQuickJump = (dest: (typeof QUICK_DESTINATIONS)[number]) => {
     setCityQuery("");
-    setFlyTarget({ lat: dest.lat, lon: dest.lon, zoom: dest.zoom, nonce: Date.now() });
+    const zoomTarget = dest.cityKey && trainedSet.has(dest.cityKey) ? 11 : dest.zoom;
+    setFlyTarget({ lat: dest.lat, lon: dest.lon, zoom: zoomTarget, nonce: Date.now() });
     if (dest.zoom >= 9) {
       setIsIndiaOverviewView(false);
       setCoords({ lat: dest.lat, lon: dest.lon });
@@ -262,6 +364,9 @@ export function App() {
               Airshed Fusion ·{" "}
               {isIndiaOverviewView ? "All-India Overview" : attribution ? attribution.city : "All-India Live"}
               <span className="tier-pill">{tierLabel}</span>
+              {isIndiaOverviewView && attribution && (
+                <span className="tier-pill-muted">Pinned: {attribution.city}</span>
+              )}
             </h1>
             <p>
               Always-Live All-India Source Attribution · Zero API Keys (CPCB · Open-Meteo CAMS · Climate TRACE · FIRMS)
@@ -315,6 +420,8 @@ export function App() {
 
           <div className="quick-pills">
             {QUICK_DESTINATIONS.map((dest) => {
+              const isTrainedDest = Boolean(dest.cityKey && trainedSet.has(dest.cityKey));
+              const pillLabel = isTrainedDest ? `${dest.label} · 0.01°` : dest.label;
               const isActivePill =
                 (dest.zoom < 9 && isIndiaOverviewView) ||
                 (!isIndiaOverviewView &&
@@ -327,7 +434,7 @@ export function App() {
                   className={`btn-xs ${isActivePill ? "btn-primary" : ""}`}
                   onClick={() => handleQuickJump(dest)}
                 >
-                  {dest.label}
+                  {pillLabel}
                 </button>
               );
             })}
@@ -358,7 +465,11 @@ export function App() {
       <section className="telemetry-ribbon">
         <div className="metric-card">
           <div className="metric-label">
-            <span>{isPolicyActive ? "Scenario PM2.5" : "Receptor PM2.5"}</span>
+            <span>
+              {isPolicyActive
+                ? `Scenario PM2.5${isIndiaOverviewView && attribution ? ` · ${attribution.city}` : ""}`
+                : `Receptor PM2.5${isIndiaOverviewView && attribution ? ` · ${attribution.city}` : ""}`}
+            </span>
             {aqiNum != null && (
               <span className={`aqi-chip ${aqiBadgeClass(aqiNum)}`}>
                 AQI {aqiNum} · {aqiCat}
@@ -425,6 +536,7 @@ export function App() {
           selectedLat={coords.lat}
           selectedLon={coords.lon}
           hoursAgo={hoursAgo}
+          scenarioDeltaPct={isPolicyActive && simulation ? simulation.delta_pct : 0}
           flyTarget={flyTarget}
           onSelectCoordinate={handleSelectCoord}
           onChangeHoursAgo={setHoursAgo}
