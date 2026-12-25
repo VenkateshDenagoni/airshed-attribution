@@ -114,3 +114,32 @@ def get_sector_diurnal_factors(
     for k, sec in enumerate(sectors):
         out[:, k] = _WEEKLY_TABLE[sec][dows, hours]
     return out
+
+
+def compute_solar_elevation_sin(
+    timestamps_utc: pd.DatetimeIndex | pd.Series | pd.Timestamp,
+    lat: float,
+    lon: float,
+) -> np.ndarray:
+    """Return sin(solar elevation angle) for each UTC timestamp at ``(lat, lon)``."""
+    if isinstance(timestamps_utc, pd.Timestamp):
+        ts_idx = pd.DatetimeIndex([timestamps_utc])
+    else:
+        ts_idx = pd.DatetimeIndex(pd.to_datetime(timestamps_utc, utc=True))
+    if ts_idx.tz is None:
+        ts_idx = ts_idx.tz_localize("UTC")
+
+    doy = ts_idx.day_of_year.to_numpy(dtype=np.float64)
+    utc_hour = (
+        ts_idx.hour.to_numpy(dtype=np.float64)
+        + ts_idx.minute.to_numpy(dtype=np.float64) / 60.0
+    )
+    decl_rad = np.deg2rad(23.44 * np.sin(2.0 * np.pi * (doy - 81.0) / 365.25))
+    solar_time_h = utc_hour + float(lon) / 15.0
+    hour_angle_rad = np.deg2rad(15.0 * (solar_time_h - 12.0))
+    lat_rad = np.deg2rad(float(lat))
+    sin_elev = (
+        np.sin(lat_rad) * np.sin(decl_rad)
+        + np.cos(lat_rad) * np.cos(decl_rad) * np.cos(hour_angle_rad)
+    )
+    return np.clip(sin_elev, -1.0, 1.0)

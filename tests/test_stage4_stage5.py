@@ -90,3 +90,21 @@ def test_conformal_calibrator_hits_target_coverage() -> None:
     lo, hi = cal.predict_bounds(y_te_pred)
     cov = float(np.mean((y_te_true >= lo) & (y_te_true <= hi)))
     assert 0.85 <= cov <= 0.95
+    assert np.all(lo >= 0.0)
+
+    # Regime-conditioned log-conformal calibration across winter inversion vs monsoon
+    reg_cal = np.array(["monsoon"] * 200 + ["winter_inversion"] * 200)
+    y_reg_true = np.maximum(
+        y_cal_pred + rng.normal(0.0, np.where(reg_cal == "winter_inversion", 8.0, 2.0)),
+        0.5,
+    )
+    cal_r = ConformalIntervalCalibrator(target_alpha=0.10).fit(y_reg_true, y_cal_pred, regimes=reg_cal)
+    reg_te = np.array(["monsoon"] * 200 + ["winter_inversion"] * 200)
+    y_te_r = np.maximum(
+        y_te_pred + rng.normal(0.0, np.where(reg_te == "winter_inversion", 8.0, 2.0)),
+        0.5,
+    )
+    lo_r, hi_r = cal_r.predict_bounds(y_te_pred, regimes=reg_te)
+    cov_r = float(np.mean((y_te_r >= lo_r) & (y_te_r <= hi_r)))
+    assert 0.85 <= cov_r <= 0.95
+    assert np.mean(hi_r[200:] - lo_r[200:]) > np.mean(hi_r[:200] - lo_r[:200])

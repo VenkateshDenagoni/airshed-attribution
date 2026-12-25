@@ -121,6 +121,7 @@ def _build_ctm_calibrated_targets(
     sec_to_idx = {s: i for i, s in enumerate(SECTORS)}
     group_mats: dict[str, list[np.ndarray]] = {g: [] for g in POLICY_GROUPS}
 
+    has_precip = "precipitation" in sub.columns
     for ts, grp_df in sub.groupby("timestamp_utc", sort=True):
         D = dispersion.transfer_matrix(
             grp_df["latitude"].to_numpy(dtype=np.float64),
@@ -129,6 +130,8 @@ def _build_ctm_calibrated_targets(
             v_ms=float(grp_df["v_wind"].iloc[0]),
             pblh_m=float(grp_df["pblh_filled"].iloc[0]),
             timestamp_utc=pd.Timestamp(ts),
+            precip_mm_h=float(grp_df["precipitation"].iloc[0]) if has_precip else None,
+            target_ts_utc=pd.Timestamp(ts),
         )
         agg = {g: np.zeros(len(grp_df), dtype=np.float64) for g in POLICY_GROUPS if g != "regional"}
         for sec, g_name in UE_SECTOR_TO_GROUP.items():

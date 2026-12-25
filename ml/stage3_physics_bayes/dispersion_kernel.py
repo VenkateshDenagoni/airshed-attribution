@@ -13,7 +13,10 @@ import pandas as pd
 from ml.config import AirshedConfig, get_airshed_config
 from ml.ingestion.load_priors import SECTORS
 from ml.ingestion.spatial_index import METERS_PER_DEG_LAT, latlon_to_local_km
-from ml.stage3_physics_bayes.diurnal_profiles import get_sector_diurnal_factors
+from ml.stage3_physics_bayes.diurnal_profiles import (
+    compute_solar_elevation_sin,
+    get_sector_diurnal_factors,
+)
 
 # Map Climate TRACE sector/subsector onto the 12 UrbanEmissions inventory sectors
 _CT_TO_UE_SECTOR: dict[str, str] = {
@@ -94,7 +97,17 @@ class VectorizedDispersionModel:
                 src_q = np.vstack([src_q, pt_q])
                 is_point = np.concatenate([is_point, np.ones(len(pts), dtype=bool)])
 
-        # Append recent active FIRMS fire hotspots mapped to open burning ("waste")
+        # Append recent active FIRMS fire hotspots with causal timestamp/FRP/confidence metadata
+        self.static_x_m = src_x_m
+        self.static_y_m = src_y_m
+        self.non_fire_q = src_q
+        self.static_is_point = is_point
+
+        fire_x_m = np.empty(0, dtype=np.float64)
+        fire_y_m = np.empty(0, dtype=np.float64)
+        fire_raw_ug_s = np.empty(0, dtype=np.float64)
+        fire_epoch_s = np.full(0, np.nan, dtype=np.float64)
+
         if firms_df is not None and not firms_df.empty:
             fx_km, fy_km = latlon_to_local_km(
                 firms_df["latitude"].to_numpy(dtype=np.float64),
@@ -102,17 +115,55 @@ class VectorizedDispersionModel:
                 ref_lat=self.cfg.center_lat,
                 ref_lon=self.cfg.center_lon,
             )
-            fire_q = np.zeros((len(firms_df), len(self.sectors)), dtype=np.float64)
-            waste_col = self.sectors.index("waste")
-            # Typical biomass burning PM2.5 emission factor ~200 g/s per GW (~2.0e5 ug/s per MW FRP),
-            # amortized over the 7-day NRT window (~1/7 instantaneous active weight)
+            fire_x_m = fx_km * 1000.0
+            fire_y_m = fy_km * 1000.0
             frp = np.maximum(pd.to_numeric(firms_df["frp"], errors="coerce").fillna(5.0).to_numpy(), 1.0)
-            fire_q[:, waste_col] = frp * 2.0e5 / 7.0
-            src_x_m = np.concatenate([src_x_m, fx_km * 1000.0])
-            src_y_m = np.concatenate([src_y_m, fy_km * 1000.0])
-            src_q = np.vstack([src_q, fire_q])
+            if "confidence" in firms_df.columns:
+                conf_raw = firms_df["confidence"]
+                conf_num = pd.to_numeric(conf_raw, errors="coerce")
+                conf_map = {"l": 0.5, "low": 0.5, "n": 1.0, "nominal": 1.0, "h": 1.2, "high": 1.2}
+                conf_w = np.where(
+                    conf_num.notna(),
+                    np.clip(conf_num.fillna(80.0).to_numpy(dtype=np.float64) / 80.0, 0.5, 1.2),
+                    conf_raw.astype(str).str.strip().str.lower().map(conf_map).fillna(1.0).to_numpy(dtype=np.float64),
+                )
+            else:
+                conf_w = np.ones(len(firms_df), dtype=np.float64)
+            # Biomass burning emission factor ~200 g/s per GW (~2.0e5 ug/s per MW FRP)
+            fire_raw_ug_s = frp * conf_w * 2.0e5
+
+            if "acq_date" in firms_df.columns:
+                date_s = firms_df["acq_date"].astype(str).str.strip()
+                if "acq_time" in firms_df.columns:
+                    time_s = (
+                        firms_df["acq_time"]
+                        .astype(str)
+                        .str.replace(".0", "", regex=False)
+                        .str.strip()
+                        .str.zfill(4)
+                    )
+                    dt_str = date_s + " " + time_s.str.slice(0, 2) + ":" + time_s.str.slice(2, 4)
+                    fire_dt = pd.to_datetime(dt_str, format="%Y-%m-%d %H:%M", utc=True, errors="coerce")
+                else:
+                    fire_dt = pd.to_datetime(date_s, utc=True, errors="coerce")
+                epoch_origin = pd.Timestamp("1970-01-01T00:00:00+00:00")
+                fire_epoch_s = np.where(
+                    fire_dt.notna(),
+                    (fire_dt - epoch_origin).dt.total_seconds().to_numpy(dtype=np.float64),
+                    np.nan,
+                )
+
+            fire_q_base = np.zeros((len(firms_df), len(self.sectors)), dtype=np.float64)
+            fire_q_base[:, self.sectors.index("waste")] = fire_raw_ug_s / 7.0
+            src_x_m = np.concatenate([src_x_m, fire_x_m])
+            src_y_m = np.concatenate([src_y_m, fire_y_m])
+            src_q = np.vstack([src_q, fire_q_base])
             is_point = np.concatenate([is_point, np.ones(len(firms_df), dtype=bool)])
 
+        self.fire_x_m = fire_x_m
+        self.fire_y_m = fire_y_m
+        self.fire_raw_ug_s = fire_raw_ug_s
+        self.fire_epoch_s = fire_epoch_s
         self.src_x_m = src_x_m
         self.src_y_m = src_y_m
         self.src_q_ug_s = src_q
@@ -148,11 +199,14 @@ class VectorizedDispersionModel:
         v_ms: float,
         pblh_m: float,
         timestamp_utc: pd.Timestamp | str | None = None,
+        shortwave_radiation_wm2: float | None = None,
+        precip_mm_h: float | None = None,
+        target_ts_utc: pd.Timestamp | str | None = None,
     ) -> np.ndarray:
         """Compute sector concentration matrix D of shape ``(N_receptors, 12)`` in ug/m^3.
 
-        Each entry D[r, k] is the forward-modeled PM2.5 contribution at receptor ``r``
-        from sector ``k`` assuming unit prior multiplier ``alpha_k = 1.0``.
+        Includes continuous Pasquill/Briggs thermal stability dispersion, wet scavenging +
+        surface dust wetting from precipitation, and causal FIRMS fire age decay.
         """
         rx_km, ry_km = latlon_to_local_km(
             np.asarray(receptor_lats, dtype=np.float64),
@@ -167,52 +221,120 @@ class VectorizedDispersionModel:
         u_eff = max(wind_spd, 0.9)
         h_pbl = float(np.clip(pblh_m if np.isfinite(pblh_m) else 550.0, 90.0, 2400.0))
 
-        # Wind unit vector (direction pollutant blows TOWARD)
         if wind_spd > 0.15:
             ux = u_ms / wind_spd
             uy = v_ms / wind_spd
         else:
             ux, uy = 1.0, 0.0
 
-        # Vector from source i -> receptor r: dx = rx - sx, dy = ry - sy
-        dx = rx_m[:, None] - self.src_x_m[None, :]
-        dy = ry_m[:, None] - self.src_y_m[None, :]
+        ts_parsed: pd.Timestamp | None = None
+        if timestamp_utc is not None:
+            ts_parsed = pd.Timestamp(timestamp_utc)
+            if ts_parsed.tzinfo is None:
+                ts_parsed = ts_parsed.tz_localize("UTC")
 
-        # Along-wind positive when source is UPWIND of receptor
-        along = dx * ux + dy * uy
-        cross = -dx * uy + dy * ux
+        # Continuous thermal stability phi in [-1 (convective unstable), +1 (stable inversion)]
+        if shortwave_radiation_wm2 is not None and np.isfinite(shortwave_radiation_wm2):
+            s_eff = max(0.0, float(shortwave_radiation_wm2))
+        elif ts_parsed is not None:
+            sin_elev = float(compute_solar_elevation_sin(ts_parsed, self.cfg.center_lat, self.cfg.center_lon)[0])
+            s_eff = max(0.0, 990.0 * sin_elev - 30.0)
+        else:
+            s_eff = -1.0
 
-        # Allow small overlap (-650 m) for receptor's own 1 km grid cell
-        upwind_mask = along >= -650.0
-        x_pos = np.maximum(along, 0.0)
+        if s_eff < 0.0:
+            phi = 0.0
+        else:
+            phi_conv = 0.0
+            if s_eff > 40.0:
+                phi_conv = -float(
+                    np.clip(
+                        (s_eff / 650.0) * (3.5 / max(wind_spd, 1.0)) * float(np.clip(h_pbl / 900.0, 0.4, 1.5)),
+                        0.0,
+                        1.0,
+                    )
+                )
+            phi_inv = 0.0
+            if s_eff <= 40.0 or h_pbl < 320.0:
+                phi_inv = float(
+                    np.clip(
+                        (1.0 - wind_spd / 5.5) * float(np.clip((420.0 - h_pbl) / 320.0, 0.0, 1.0)),
+                        0.0,
+                        1.0,
+                    )
+                )
+            phi = float(np.clip(phi_conv + phi_inv, -1.0, 1.0))
 
-        # Urban Gaussian plume sigma_y and mixed-layer vertical dilution H_mix
-        sigma_y = np.hypot(550.0, 0.12 * x_pos)
-        sigma_z = np.hypot(35.0, 0.08 * x_pos)
-        h_mix = np.clip(np.minimum(h_pbl, 1.35 * sigma_z), 40.0, h_pbl)
-
-        denom = math.sqrt(2.0 * math.pi) * sigma_y * u_eff * h_mix
-        gauss_cross = np.exp(-0.5 * (cross / sigma_y) ** 2)
-        decay = np.exp(-x_pos / 85_000.0)
-        adv_kernel = np.where(upwind_mask, (gauss_cross * decay) / denom, 0.0)
-
-        # Add calm/sub-grid turbulent meandering puff for very low wind speeds
+        ay = 0.14 - 0.055 * phi
+        az = 0.095 - 0.055 * phi
+        rain = max(float(precip_mm_h) if (precip_mm_h is not None and np.isfinite(precip_mm_h)) else 0.0, 0.0)
+        lambda_wet = 4.5e-5 * (rain**0.70) if rain > 0.0 else 0.0
+        puff_wet_factor = math.exp(-lambda_wet * 1800.0)
         calm_weight = float(np.clip((1.6 - wind_spd) / 1.6, 0.08, 0.55))
-        r2 = dx * dx + dy * dy
         puff_sigma = 1400.0
-        puff_kernel = calm_weight * np.exp(-0.5 * r2 / (puff_sigma**2)) / (
+        puff_norm = (
             math.sqrt(2.0 * math.pi) * puff_sigma * u_eff * max(60.0, 0.45 * h_pbl)
         )
 
-        # Convert g/m^3 -> ug/m^3 already accounted for since src_q is in ug/s and dims in meters
-        kernel = (adv_kernel + puff_kernel) * self.kernel_calibration  # (N_receptors, N_sources)
-        conc_raw = kernel @ self.src_q_ug_s  # (N_receptors, 12) in ug/m^3
+        def _kernel_for(sx_m: np.ndarray, sy_m: np.ndarray, pts_mask: np.ndarray) -> np.ndarray:
+            if len(sx_m) == 0:
+                return np.zeros((len(rx_m), 0), dtype=np.float64)
+            dx = rx_m[:, None] - sx_m[None, :]
+            dy = ry_m[:, None] - sy_m[None, :]
+            along = dx * ux + dy * uy
+            cross = -dx * uy + dy * ux
+            upwind_mask = along >= -650.0
+            x_pos = np.maximum(along, 0.0)
 
-        if timestamp_utc is not None:
-            ts = pd.Timestamp(timestamp_utc)
-            if ts.tzinfo is None:
-                ts = ts.tz_localize("UTC")
-            diurnal = get_sector_diurnal_factors(ts, sectors=self.sectors)[0]  # (12,)
+            sig_y = np.hypot(550.0, (ay * x_pos) / np.sqrt(1.0 + 0.0004 * x_pos))
+            sig_z0 = np.where(pts_mask[None, :], 55.0, 35.0)
+            sig_z = np.hypot(sig_z0, (az * x_pos) / np.sqrt(1.0 + 0.0015 * x_pos))
+            h_mix = np.clip(np.minimum(h_pbl, 1.35 * sig_z), 40.0, h_pbl)
+
+            denom = math.sqrt(2.0 * math.pi) * sig_y * u_eff * h_mix
+            gauss_cross = np.exp(-0.5 * (cross / sig_y) ** 2)
+            decay = np.exp(-x_pos / 85_000.0 - lambda_wet * (x_pos / u_eff + 1800.0))
+            adv_kernel = np.where(upwind_mask, (gauss_cross * decay) / denom, 0.0)
+
+            r2 = dx * dx + dy * dy
+            puff_kernel = (calm_weight * puff_wet_factor) * np.exp(-0.5 * r2 / (puff_sigma**2)) / puff_norm
+            return (adv_kernel + puff_kernel) * self.kernel_calibration
+
+        k_static = _kernel_for(self.static_x_m, self.static_y_m, self.static_is_point)
+        conc_raw = k_static @ self.non_fire_q  # (N_receptors, 12) in ug/m^3
+
+        if len(self.fire_x_m) > 0:
+            ts_ref = None
+            if target_ts_utc is not None:
+                ts_ref = pd.Timestamp(target_ts_utc)
+                if ts_ref.tzinfo is None:
+                    ts_ref = ts_ref.tz_localize("UTC")
+            elif ts_parsed is not None:
+                ts_ref = ts_parsed
+
+            if ts_ref is not None and np.any(np.isfinite(self.fire_epoch_s)):
+                ref_epoch = float(ts_ref.timestamp())
+                dt_h = (ref_epoch - self.fire_epoch_s) / 3600.0
+                active_fire = np.isfinite(dt_h) & (dt_h >= 0.0) & (dt_h <= 96.0)
+                w_fire = np.where(
+                    np.isfinite(self.fire_epoch_s),
+                    np.where(active_fire, np.exp(-np.clip(dt_h, 0.0, 96.0) / 18.0), 0.0),
+                    1.0 / 7.0,
+                )
+            else:
+                w_fire = np.full(len(self.fire_x_m), 1.0 / 7.0, dtype=np.float64)
+
+            if np.any(w_fire > 0.0):
+                k_fire = _kernel_for(self.fire_x_m, self.fire_y_m, np.ones(len(self.fire_x_m), dtype=bool))
+                conc_raw[:, self.sectors.index("waste")] += k_fire @ (self.fire_raw_ug_s * w_fire)
+
+        if rain > 0.0:
+            wet_dust = math.exp(-0.45 * min(rain, 8.0))
+            conc_raw[:, self.sectors.index("dust")] *= wet_dust
+            conc_raw[:, self.sectors.index("const")] *= wet_dust
+
+        if ts_parsed is not None:
+            diurnal = get_sector_diurnal_factors(ts_parsed, sectors=self.sectors)[0]
             conc_raw = conc_raw * diurnal[None, :]
 
         return conc_raw

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -15,6 +17,7 @@ from evaluation.metrics import chang_hanna_summary, r2_score_safe
 from evaluation.splitters import leave_one_station_out_splits
 from ml.config import get_airshed_config
 from ml.ingestion.load_priors import SECTORS
+from ml.ingestion.spatial_index import latlon_to_local_km
 from ml.stage3_physics_bayes.dispersion_kernel import (
     VectorizedDispersionModel,
     build_upwind_plume_geojson,
@@ -22,10 +25,17 @@ from ml.stage3_physics_bayes.dispersion_kernel import (
 
 logger = logging.getLogger(__name__)
 
+_DEFAULT_TRACER_BASELINES: dict[str, float] = {
+    "no2_ref": 15.0,
+    "so2_ref": 8.5,
+    "co_ref": 0.60,
+    "pm_ratio_ref": 0.52,
+}
+
 
 @dataclass
 class AttributionResult:
-    """Posterior sector attribution + covariance + plume GeoJSON for one query point."""
+    """Posterior sector attribution + Stage 3.5 kriging + covariance + plume GeoJSON."""
 
     sectors: tuple[str, ...]
     alpha_sectors: np.ndarray
@@ -39,6 +49,135 @@ class AttributionResult:
     mass_residual_pct: float
     upwind_plume_geojson: dict[str, Any]
     latency_ms: float
+    krige_residual_ug: float = 0.0
+    krige_std_ug: float = 0.0
+    sector_d_12: np.ndarray | None = None
+
+
+class SpatialResidualKriging:
+    """Stage 3.5 Ordinary Kriging over exponential spatial variogram of MAP station residuals."""
+
+    def __init__(
+        self,
+        range_km: float = 12.0,
+        nugget_ratio: float = 0.15,
+        shrinkage: float = 0.85,
+        ref_lat: float = 17.45,
+        ref_lon: float = 78.45,
+    ) -> None:
+        self.range_km = float(np.clip(range_km, 4.0, 35.0))
+        self.nugget_ratio = float(np.clip(nugget_ratio, 0.03, 0.60))
+        self.shrinkage = float(np.clip(shrinkage, 0.0, 1.0))
+        self.ref_lat = float(ref_lat)
+        self.ref_lon = float(ref_lon)
+        self._st_x_km = np.empty(0, dtype=np.float64)
+        self._st_y_km = np.empty(0, dtype=np.float64)
+        self._resids = np.empty(0, dtype=np.float64)
+        self._saddle_inv = np.empty((0, 0), dtype=np.float64)
+        self._sill = 4.0
+
+    def fit_from_residuals(
+        self,
+        station_lats: np.ndarray,
+        station_lons: np.ndarray,
+        residuals: np.ndarray,
+    ) -> SpatialResidualKriging:
+        res_arr = np.asarray(residuals, dtype=np.float64)
+        lats_arr = np.asarray(station_lats, dtype=np.float64)
+        lons_arr = np.asarray(station_lons, dtype=np.float64)
+        ok = np.isfinite(res_arr) & np.isfinite(lats_arr) & np.isfinite(lons_arr)
+        if int(np.sum(ok)) < 2:
+            self._resids = np.empty(0, dtype=np.float64)
+            return self
+
+        sx, sy = latlon_to_local_km(
+            lats_arr[ok], lons_arr[ok], ref_lat=self.ref_lat, ref_lon=self.ref_lon
+        )
+        self._st_x_km = sx
+        self._st_y_km = sy
+        self._resids = res_arr[ok]
+        self._sill = max(float(np.var(self._resids)), 4.0)
+
+        m = len(self._resids)
+        dmat = np.hypot(sx[:, None] - sx[None, :], sy[:, None] - sy[None, :])
+        K = np.exp(-dmat / self.range_km) + np.eye(m, dtype=np.float64) * self.nugget_ratio
+        saddle = np.zeros((m + 1, m + 1), dtype=np.float64)
+        saddle[:m, :m] = K
+        saddle[:m, m] = 1.0
+        saddle[m, :m] = 1.0
+        self._saddle_inv = np.linalg.pinv(saddle, rcond=1e-8)
+        return self
+
+    def predict(self, lat: float, lon: float) -> tuple[float, float]:
+        """Return clipped residual adjustment ``e_hat`` and kriging std ``sigma_krige``."""
+        m = len(self._resids)
+        if m < 2 or self.shrinkage <= 0.0:
+            return 0.0, 0.0
+
+        qx, qy = latlon_to_local_km(lat, lon, ref_lat=self.ref_lat, ref_lon=self.ref_lon)
+        d_q = np.hypot(qx - self._st_x_km, qy - self._st_y_km)
+        k_vec = np.exp(-d_q / self.range_km)
+        rhs = np.concatenate([k_vec, [1.0]])
+        sol = self._saddle_inv @ rhs
+        weights = sol[:m]
+        mu = float(sol[m])
+
+        raw_est = float(np.dot(weights, self._resids)) * self.shrinkage
+        e_min, e_max = float(np.min(self._resids)), float(np.max(self._resids))
+        e_hat = float(np.clip(raw_est, min(e_min, 0.0), max(e_max, 0.0)))
+        if e_min <= raw_est <= e_max:
+            e_hat = raw_est
+        else:
+            e_hat = float(np.clip(raw_est, e_min, e_max))
+
+        krige_var = self._sill * max(0.0, 1.0 - float(np.dot(weights, k_vec)) - mu)
+        return e_hat, math.sqrt(krige_var)
+
+    @classmethod
+    def fit_from_window_predictions(
+        cls,
+        station_ids: Sequence[str] | np.ndarray,
+        lats: np.ndarray,
+        lons: np.ndarray,
+        timestamps: Sequence[pd.Timestamp] | np.ndarray,
+        y_obs: np.ndarray,
+        y_fit: np.ndarray,
+        target_ts: pd.Timestamp,
+        ref_lat: float,
+        ref_lon: float,
+        range_km: float = 12.0,
+        shrinkage: float = 0.85,
+        tau_hours: float = 3.0,
+    ) -> SpatialResidualKriging:
+        """Compute exponentially weighted trailing residuals per station and fit kriging."""
+        ts_arr = pd.to_datetime(timestamps, utc=True)
+        dt_h = (target_ts - ts_arr).total_seconds() / 3600.0
+        resid = np.asarray(y_obs, dtype=np.float64) - np.asarray(y_fit, dtype=np.float64)
+        valid = np.isfinite(resid) & (dt_h >= -1e-6) & (dt_h <= 4.5)
+        if not np.any(valid):
+            valid = np.isfinite(resid)
+        w = np.exp(-np.maximum(dt_h, 0.0) / tau_hours)
+
+        acc: dict[str, list[float]] = {}
+        for i in np.where(valid)[0]:
+            sid = str(station_ids[i])
+            wt = float(w[i])
+            entry = acc.get(sid)
+            if entry is None:
+                acc[sid] = [float(lats[i]), float(lons[i]), wt * float(resid[i]), wt]
+            else:
+                entry[2] += wt * float(resid[i])
+                entry[3] += wt
+
+        if len(acc) < 2:
+            return cls(range_km=range_km, shrinkage=shrinkage, ref_lat=ref_lat, ref_lon=ref_lon)
+
+        st_lats = np.array([v[0] for v in acc.values()], dtype=np.float64)
+        st_lons = np.array([v[1] for v in acc.values()], dtype=np.float64)
+        st_res = np.array([v[2] / max(v[3], 1e-6) for v in acc.values()], dtype=np.float64)
+        return cls(
+            range_km=range_km, shrinkage=shrinkage, ref_lat=ref_lat, ref_lon=ref_lon
+        ).fit_from_residuals(st_lats, st_lons, st_res)
 
 
 class BayesianMAPAssimilator:
@@ -51,12 +190,20 @@ class BayesianMAPAssimilator:
         sector_prior_std: float = 0.90,
         regional_prior_std: float = 0.45,
         regional_bias_calibration: float = 1.0,
+        krige_range_km: float = 12.0,
+        krige_shrinkage: float = 0.85,
+        tracer_baselines: dict[str, float] | None = None,
     ) -> None:
         self.dispersion = dispersion_model
         self.sigma_obs = float(sigma_obs)
         self.sector_prior_std = float(sector_prior_std)
         self.regional_prior_std = float(regional_prior_std)
         self.regional_bias_calibration = float(regional_bias_calibration)
+        self.krige_range_km = float(krige_range_km)
+        self.krige_shrinkage = float(krige_shrinkage)
+        self.tracer_baselines = dict(_DEFAULT_TRACER_BASELINES)
+        if tracer_baselines:
+            self.tracer_baselines.update(tracer_baselines)
 
     def _prior_stds(self, n_sectors: int) -> np.ndarray:
         return np.concatenate(
@@ -74,6 +221,12 @@ class BayesianMAPAssimilator:
         prior_std_override: float | None = None,
         no2_mean: float | None = None,
         so2_mean: float | None = None,
+        co_mean: float | None = None,
+        pm10_mean: float | None = None,
+        pm25_mean: float | None = None,
+        D_coarse_stations: np.ndarray | None = None,
+        y_coarse_obs: np.ndarray | None = None,
+        tracer_baselines: dict[str, float] | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Solve regularized L-BFGS-B MAP for ``alpha = [alpha_1..alpha_12, alpha_reg]``."""
         n_obs, n_sec = D_stations.shape
@@ -100,14 +253,65 @@ class BayesianMAPAssimilator:
         inv_var_prior = 1.0 / (prior_stds**2)
         alpha0 = np.ones(n_sec + 1, dtype=np.float64)
 
-        # Multi-species chemical tracer soft-priors: NO2 informs road/transport, SO2 informs industry
-        if no2_mean is not None and np.isfinite(no2_mean):
-            no2_scale = float(np.clip(no2_mean / 15.0, 0.7, 1.5))
-            alpha0[SECTORS.index("road")] = no2_scale
-        if so2_mean is not None and np.isfinite(so2_mean):
-            so2_scale = float(np.clip(so2_mean / 8.5, 0.7, 1.5))
-            alpha0[SECTORS.index("indlight")] = so2_scale
-            alpha0[SECTORS.index("indheavy")] = so2_scale
+        refs = dict(self.tracer_baselines)
+        if tracer_baselines:
+            refs.update(tracer_baselines)
+
+        r_no2 = (
+            float(no2_mean) / max(refs["no2_ref"], 1.0)
+            if (no2_mean is not None and np.isfinite(no2_mean) and no2_mean > 0.0)
+            else None
+        )
+        r_so2 = (
+            float(so2_mean) / max(refs["so2_ref"], 1.0)
+            if (so2_mean is not None and np.isfinite(so2_mean) and so2_mean > 0.0)
+            else None
+        )
+        r_co = (
+            float(co_mean) / max(refs["co_ref"], 0.05)
+            if (co_mean is not None and np.isfinite(co_mean) and co_mean > 0.0)
+            else None
+        )
+
+        # Normalized multi-species chemical tracer soft-priors
+        if r_no2 is not None:
+            co_boost = (r_co**0.25) if r_co is not None else 1.0
+            alpha0[SECTORS.index("road")] = float(np.clip((r_no2**0.50) * co_boost, 0.55, 1.85))
+            alpha0[SECTORS.index("dgset")] = float(np.clip(0.5 + 0.5 * (r_no2**0.50), 0.65, 1.50))
+        if r_so2 is not None:
+            alpha0[SECTORS.index("indheavy")] = float(np.clip(r_so2**0.70, 0.55, 1.85))
+            alpha0[SECTORS.index("indlight")] = float(np.clip(0.3 + 0.7 * (r_so2**0.60), 0.60, 1.65))
+            alpha0[SECTORS.index("bricks")] = float(np.clip(0.4 + 0.6 * (r_so2**0.55), 0.60, 1.60))
+        if r_co is not None:
+            no2_base = max(r_no2 if r_no2 is not None else 1.0, 0.4)
+            biomass_ratio = float(np.clip((r_co / no2_base) ** 0.45, 0.65, 1.55))
+            alpha0[SECTORS.index("cook")] = float(np.clip((r_co**0.50) * biomass_ratio, 0.55, 1.85))
+            alpha0[SECTORS.index("waste")] = alpha0[SECTORS.index("cook")]
+        if (
+            pm10_mean is not None
+            and np.isfinite(pm10_mean)
+            and pm10_mean > 1.0
+            and pm25_mean is not None
+            and np.isfinite(pm25_mean)
+            and pm25_mean >= 0.0
+        ):
+            pm_ratio = float(np.clip(pm25_mean / max(pm10_mean, 1.0), 0.15, 0.95))
+            z_coarse = (refs["pm_ratio_ref"] - pm_ratio) / 0.15
+            alpha0[SECTORS.index("dust")] = float(np.clip(math.exp(0.45 * z_coarse), 0.50, 2.00))
+            alpha0[SECTORS.index("const")] = float(np.clip(math.exp(0.35 * z_coarse), 0.55, 1.80))
+
+        # Optional coarse PM10-PM2.5 joint likelihood constraint
+        A_coarse = np.empty((0, n_sec + 1), dtype=np.float64)
+        y_coarse_v = np.empty(0, dtype=np.float64)
+        inv_var_coarse = 0.0
+        if D_coarse_stations is not None and y_coarse_obs is not None:
+            yc_arr = np.asarray(y_coarse_obs, dtype=np.float64)
+            ok_c = np.isfinite(yc_arr) & (yc_arr >= 0.0) & np.all(np.isfinite(D_coarse_stations), axis=1)
+            if np.any(ok_c):
+                A_coarse = np.column_stack([D_coarse_stations[ok_c], np.zeros(int(np.sum(ok_c)))])
+                y_coarse_v = yc_arr[ok_c]
+                sigma_coarse = max(25.0, 0.35 * float(np.mean(y_coarse_v)))
+                inv_var_coarse = 1.0 / (sigma_coarse**2)
 
         def neg_log_post_and_grad(alpha: np.ndarray) -> tuple[float, np.ndarray]:
             resid = A @ alpha - y
@@ -116,6 +320,10 @@ class BayesianMAPAssimilator:
                 np.sum(inv_var_prior * (diff_prior**2))
             )
             grad = inv_var_obs * (A.T @ resid) + inv_var_prior * diff_prior
+            if inv_var_coarse > 0.0:
+                res_c = A_coarse @ alpha - y_coarse_v
+                val += 0.5 * inv_var_coarse * float(np.dot(res_c, res_c))
+                grad += inv_var_coarse * (A_coarse.T @ res_c)
             return val, grad
 
         bounds = [(0.05, 6.0)] * n_sec + [(0.20, 2.5)]
@@ -129,8 +337,9 @@ class BayesianMAPAssimilator:
         )
         alpha_map = np.asarray(res.x, dtype=np.float64)
 
-        # Gauss-Newton Hessian of negative log-posterior -> Laplace posterior covariance
         hessian = inv_var_obs * (A.T @ A) + np.diag(inv_var_prior)
+        if inv_var_coarse > 0.0:
+            hessian += inv_var_coarse * (A_coarse.T @ A_coarse)
         cov_alpha = np.linalg.pinv(hessian, rcond=1e-8)
         return alpha_map, cov_alpha
 
@@ -145,17 +354,30 @@ class BayesianMAPAssimilator:
         query_timestamp_utc: pd.Timestamp | str,
         query_c_regional_prior: float,
         wind_history_uv: list[tuple[float, float]] | None = None,
+        query_precip_mm_h: float | None = None,
+        use_kriging: bool = True,
     ) -> AttributionResult:
-        """Assimilate a trailing station window and attribute contributions at (lat, lon)."""
+        """Assimilate trailing station window, run Stage 3 MAP + Stage 3.5 Kriging at (lat, lon)."""
         t0 = time.perf_counter()
+
+        query_ts = pd.Timestamp(query_timestamp_utc)
+        if query_ts.tzinfo is None:
+            query_ts = query_ts.tz_localize("UTC")
 
         d_blocks = []
         y_blocks = []
         reg_blocks = []
+        st_ids_blocks = []
+        lats_blocks = []
+        lons_blocks = []
+        ts_blocks = []
         hist_uv: list[tuple[float, float]] = []
+        has_precip = "precipitation" in window_station_records.columns
+
         for ts, grp in window_station_records.groupby("timestamp_utc", sort=True):
             u_t = float(grp["u_wind"].iloc[0])
             v_t = float(grp["v_wind"].iloc[0])
+            rain_t = float(grp["precipitation"].iloc[0]) if has_precip else None
             hist_uv.append((u_t, v_t))
             d_t = self.dispersion.transfer_matrix(
                 grp["latitude"].to_numpy(dtype=np.float64),
@@ -164,27 +386,42 @@ class BayesianMAPAssimilator:
                 v_ms=v_t,
                 pblh_m=float(grp["pblh_filled"].iloc[0]),
                 timestamp_utc=pd.Timestamp(ts),
+                precip_mm_h=rain_t,
+                target_ts_utc=pd.Timestamp(ts),
             )
             d_blocks.append(d_t)
             y_blocks.append(grp["pm2_5_cleaned"].to_numpy(dtype=np.float64))
             reg_blocks.append(grp["c_regional_pred"].to_numpy(dtype=np.float64) * self.regional_bias_calibration)
+            st_ids_blocks.append(grp["station_id"].astype(str).to_numpy())
+            lats_blocks.append(grp["latitude"].to_numpy(dtype=np.float64))
+            lons_blocks.append(grp["longitude"].to_numpy(dtype=np.float64))
+            ts_blocks.extend([pd.Timestamp(ts)] * len(grp))
 
         D_stack = np.vstack(d_blocks)
         y_stack = np.concatenate(y_blocks)
         reg_stack = np.concatenate(reg_blocks)
-        no2_mean = (
-            float(pd.to_numeric(window_station_records["no2"], errors="coerce").median())
-            if "no2" in window_station_records.columns
-            else None
-        )
-        so2_mean = (
-            float(pd.to_numeric(window_station_records["so2"], errors="coerce").median())
-            if "so2" in window_station_records.columns
-            else None
-        )
+
+        def _col_median(col: str) -> float | None:
+            if col not in window_station_records.columns:
+                return None
+            val = float(pd.to_numeric(window_station_records[col], errors="coerce").median())
+            return val if np.isfinite(val) else None
+
+        no2_mean = _col_median("no2")
+        so2_mean = _col_median("so2")
+        co_mean = _col_median("co")
+        pm10_mean = _col_median("pm10")
+        pm25_mean = _col_median("pm2_5_cleaned")
 
         alpha_map, cov_alpha = self.solve_map(
-            D_stack, y_stack, reg_stack, no2_mean=no2_mean, so2_mean=so2_mean
+            D_stack,
+            y_stack,
+            reg_stack,
+            no2_mean=no2_mean,
+            so2_mean=so2_mean,
+            co_mean=co_mean,
+            pm10_mean=pm10_mean,
+            pm25_mean=pm25_mean,
         )
         alpha_loc = alpha_map[:-1]
         alpha_reg = float(alpha_map[-1])
@@ -195,18 +432,13 @@ class BayesianMAPAssimilator:
             u_ms=query_u_ms,
             v_ms=query_v_ms,
             pblh_m=query_pblh_m,
-            timestamp_utc=query_timestamp_utc,
+            timestamp_utc=query_ts,
+            precip_mm_h=query_precip_mm_h,
+            target_ts_utc=query_ts,
         )[0]
-        sector_ug = alpha_loc * D_query
+        sector_ug = np.maximum(alpha_loc * D_query, 0.0)
         reg_ug = max(0.0, alpha_reg * float(query_c_regional_prior) * self.regional_bias_calibration)
-        total_ug = float(np.sum(sector_ug) + reg_ug)
-        denom = max(total_ug, 1e-6)
 
-        sector_shares = {
-            sec: round(float(100.0 * val / denom), 3)
-            for sec, val in zip(self.dispersion.sectors, sector_ug)
-        }
-        reg_share = round(float(100.0 * reg_ug / denom), 3)
         y_fit_stack = D_stack @ alpha_loc + alpha_reg * reg_stack
         valid_fit = np.isfinite(y_stack) & np.isfinite(y_fit_stack)
         if np.any(valid_fit):
@@ -215,6 +447,43 @@ class BayesianMAPAssimilator:
             mass_residual_pct = abs(fit_mean - obs_mean) / max(abs(obs_mean), 1e-6) * 100.0
         else:
             mass_residual_pct = 0.0
+
+        krige_e = 0.0
+        krige_std = 0.0
+        if use_kriging and self.krige_shrinkage > 0.0 and len(y_stack) >= 2:
+            kriger = SpatialResidualKriging.fit_from_window_predictions(
+                station_ids=np.concatenate(st_ids_blocks),
+                lats=np.concatenate(lats_blocks),
+                lons=np.concatenate(lons_blocks),
+                timestamps=ts_blocks,
+                y_obs=y_stack,
+                y_fit=y_fit_stack,
+                target_ts=query_ts,
+                ref_lat=self.dispersion.cfg.center_lat,
+                ref_lon=self.dispersion.cfg.center_lon,
+                range_km=self.krige_range_km,
+                shrinkage=self.krige_shrinkage,
+            )
+            krige_e, krige_std = kriger.predict(lat, lon)
+            y_loc_3 = float(np.sum(sector_ug))
+            y_tot_3 = y_loc_3 + reg_ug
+            if y_loc_3 > 0.5 and (y_loc_3 + krige_e) >= 0.25 * y_loc_3:
+                w_sec = np.maximum(sector_ug, 0.0) * (np.maximum(np.diag(cov_alpha)[:-1], 0.0) + 0.05)
+                w_sum = float(np.sum(w_sec))
+                if w_sum > 1e-9:
+                    sector_ug = np.maximum(sector_ug + krige_e * (w_sec / w_sum), 0.0)
+            elif y_tot_3 > 1e-6:
+                scale_35 = max(0.1, y_tot_3 + krige_e) / y_tot_3
+                sector_ug = sector_ug * scale_35
+                reg_ug = reg_ug * scale_35
+
+        total_ug = float(np.sum(sector_ug) + reg_ug)
+        denom = max(total_ug, 1e-6)
+        sector_shares = {
+            sec: round(float(100.0 * val / denom), 3)
+            for sec, val in zip(self.dispersion.sectors, sector_ug)
+        }
+        reg_share = round(float(100.0 * reg_ug / denom), 3)
 
         plume_geo = build_upwind_plume_geojson(
             lat=lat,
@@ -239,6 +508,9 @@ class BayesianMAPAssimilator:
             mass_residual_pct=mass_residual_pct,
             upwind_plume_geojson=plume_geo,
             latency_ms=latency_ms,
+            krige_residual_ug=round(float(krige_e), 3),
+            krige_std_ug=round(float(krige_std), 3),
+            sector_d_12=D_query,
         )
 
 
@@ -269,6 +541,7 @@ def run_synthetic_twin_test(
         sub = s2[s2["timestamp_utc"].isin(win_ts)]
         d_blocks = []
         reg_blocks = []
+        has_precip = "precipitation" in sub.columns
         for ts, grp in sub.groupby("timestamp_utc", sort=True):
             d_t = dispersion.transfer_matrix(
                 grp["latitude"].to_numpy(dtype=np.float64),
@@ -277,6 +550,8 @@ def run_synthetic_twin_test(
                 v_ms=float(grp["v_wind"].iloc[0]),
                 pblh_m=float(grp["pblh_filled"].iloc[0]),
                 timestamp_utc=pd.Timestamp(ts),
+                precip_mm_h=float(grp["precipitation"].iloc[0]) if has_precip else None,
+                target_ts_utc=pd.Timestamp(ts),
             )
             d_blocks.append(d_t)
             reg_blocks.append(grp["c_regional_pred"].to_numpy(dtype=np.float64))
@@ -317,21 +592,48 @@ def run_synthetic_twin_test(
     }
 
 
+def compute_city_tracer_baselines(s2: pd.DataFrame) -> dict[str, float]:
+    """Compute city-specific training-split median chemical tracer baselines."""
+    pre = s2.iloc[: max(len(s2) - 2000, 1)]
+
+    def _med(col: str, default: float) -> float:
+        if col not in pre.columns:
+            return default
+        val = float(pd.to_numeric(pre[col], errors="coerce").median())
+        return val if (np.isfinite(val) and val > 0.0) else default
+
+    no2_ref = _med("no2", _DEFAULT_TRACER_BASELINES["no2_ref"])
+    so2_ref = _med("so2", _DEFAULT_TRACER_BASELINES["so2_ref"])
+    co_ref = _med("co", _DEFAULT_TRACER_BASELINES["co_ref"])
+    pm10_med = _med("pm10", 0.0)
+    pm25_med = _med("pm2_5_cleaned", 0.0)
+    if pm10_med > 1.0 and pm25_med > 0.0:
+        pm_ratio_ref = float(np.clip(pm25_med / pm10_med, 0.25, 0.85))
+    else:
+        pm_ratio_ref = _DEFAULT_TRACER_BASELINES["pm_ratio_ref"]
+    return {
+        "no2_ref": round(no2_ref, 3),
+        "so2_ref": round(so2_ref, 3),
+        "co_ref": round(co_ref, 3),
+        "pm_ratio_ref": round(pm_ratio_ref, 4),
+    }
+
+
 def run_loso_and_mass_validation(
     s2: pd.DataFrame,
     dispersion: VectorizedDispersionModel,
     n_eval_timestamps: int = 80,
     window_hours: int = 4,
     seed: int = 7,
+    tracer_baselines: dict[str, float] | None = None,
 ) -> dict[str, float]:
-    """Run Leave-One-Station-Out spatial CV and mass-balance conservation checks."""
+    """Run Leave-One-Station-Out spatial CV (Stage 3 + Stage 3.5 Kriged) & mass balance."""
     rng = np.random.default_rng(seed)
     ts_all = sorted(s2["timestamp_utc"].unique())
-    # Sample from the held-out recent year (last 8,000 hours) across seasons
     pool = np.arange(max(window_hours, len(ts_all) - 8000), len(ts_all))
     eval_indices = rng.choice(pool, size=n_eval_timestamps, replace=False)
 
-    # Precompute transfer matrices per sampled window to run 14-fold LOSO quickly
+    has_precip = "precipitation" in s2.columns
     cached_windows = []
     for idx in eval_indices:
         win_ts = ts_all[idx - window_hours + 1 : idx + 1]
@@ -346,18 +648,21 @@ def run_loso_and_mass_validation(
                 v_ms=float(grp["v_wind"].iloc[0]),
                 pblh_m=float(grp["pblh_filled"].iloc[0]),
                 timestamp_utc=pd.Timestamp(ts),
+                precip_mm_h=float(grp["precipitation"].iloc[0]) if has_precip else None,
+                target_ts_utc=pd.Timestamp(ts),
             )
             d_list.append(d_t)
         sub = sub.copy()
         D_all = np.vstack(d_list)
         cached_windows.append((target_ts, sub, D_all))
 
-    assimilator = BayesianMAPAssimilator(dispersion)
+    assimilator = BayesianMAPAssimilator(dispersion, tracer_baselines=tracer_baselines)
     stations = np.asarray(sorted(s2["station_id"].unique().tolist()))
 
-    loso_obs = []
-    loso_pred = []
-    assim_mass_resids = []
+    loso_obs: list[float] = []
+    loso_pred: list[float] = []
+    loso_kriged: list[float] = []
+    assim_mass_resids: list[float] = []
 
     for _, _, held_out_station in leave_one_station_out_splits(stations):
         for target_ts, sub, D_all in cached_windows:
@@ -367,26 +672,50 @@ def run_loso_and_mass_validation(
             if not np.any(is_test_arr):
                 continue
 
+            sub_tr = sub.loc[is_train]
             alpha_map, _ = assimilator.solve_map(
                 D_all[is_train],
-                sub.loc[is_train, "pm2_5_cleaned"].to_numpy(dtype=np.float64),
-                sub.loc[is_train, "c_regional_pred"].to_numpy(dtype=np.float64),
+                sub_tr["pm2_5_cleaned"].to_numpy(dtype=np.float64),
+                sub_tr["c_regional_pred"].to_numpy(dtype=np.float64),
             )
-            pred_tr = D_all[is_train] @ alpha_map[:-1] + alpha_map[-1] * sub.loc[is_train, "c_regional_pred"].to_numpy()
-            obs_tr = sub.loc[is_train, "pm2_5_cleaned"].to_numpy()
+            pred_tr = D_all[is_train] @ alpha_map[:-1] + alpha_map[-1] * sub_tr["c_regional_pred"].to_numpy()
+            obs_tr = sub_tr["pm2_5_cleaned"].to_numpy()
             assim_mass_resids.append(abs(float(np.mean(pred_tr) - np.mean(obs_tr))) / max(float(np.mean(obs_tr)), 1e-6))
 
-            pred_te = D_all[is_test_arr] @ alpha_map[:-1] + alpha_map[-1] * sub.loc[is_test_arr, "c_regional_pred"].to_numpy()
-            obs_te = sub.loc[is_test_arr, "pm2_5_cleaned"].to_numpy()
-            loso_obs.extend(obs_te.tolist())
-            loso_pred.extend(pred_te.tolist())
+            pred_te_map = float(
+                (D_all[is_test_arr] @ alpha_map[:-1])[0]
+                + alpha_map[-1] * float(sub.loc[is_test_arr, "c_regional_pred"].iloc[0])
+            )
+            kriger = SpatialResidualKriging.fit_from_window_predictions(
+                station_ids=sub_tr["station_id"].astype(str).to_numpy(),
+                lats=sub_tr["latitude"].to_numpy(dtype=np.float64),
+                lons=sub_tr["longitude"].to_numpy(dtype=np.float64),
+                timestamps=sub_tr["timestamp_utc"].to_numpy(),
+                y_obs=obs_tr,
+                y_fit=pred_tr,
+                target_ts=pd.Timestamp(target_ts),
+                ref_lat=dispersion.cfg.center_lat,
+                ref_lon=dispersion.cfg.center_lon,
+                range_km=assimilator.krige_range_km,
+                shrinkage=assimilator.krige_shrinkage,
+            )
+            te_row = sub.loc[is_test_arr].iloc[0]
+            e_hat, _ = kriger.predict(float(te_row["latitude"]), float(te_row["longitude"]))
+            obs_te = float(te_row["pm2_5_cleaned"])
+            loso_obs.append(obs_te)
+            loso_pred.append(pred_te_map)
+            loso_kriged.append(max(0.5, pred_te_map + e_hat))
 
     loso_stats = chang_hanna_summary(np.asarray(loso_obs), np.asarray(loso_pred))
+    kriged_stats = chang_hanna_summary(np.asarray(loso_obs), np.asarray(loso_kriged))
     return {
         "loso_fac2": loso_stats["fac2"],
         "loso_abs_fb": loso_stats["abs_fb"],
         "loso_ioa": loso_stats["ioa"],
         "loso_rmse": loso_stats["rmse"],
+        "kriged_loso_fac2": kriged_stats["fac2"],
+        "kriged_loso_ioa": kriged_stats["ioa"],
+        "kriged_loso_rmse": kriged_stats["rmse"],
         "mean_mass_residual_pct": float(np.mean(assim_mass_resids) * 100.0),
     }
 
@@ -396,6 +725,7 @@ def calibrate_kernel_scale(s2: pd.DataFrame, base_dispersion: VectorizedDispersi
     rng = np.random.default_rng(123)
     ts_pool = s2["timestamp_utc"].drop_duplicates().sort_values().to_numpy()
     sample_ts = rng.choice(ts_pool[:-2000], size=min(n_hours, len(ts_pool) - 2000), replace=False)
+    has_precip = "precipitation" in s2.columns
     pred_sums = []
     obs_sums = []
     for ts in sample_ts:
@@ -407,6 +737,8 @@ def calibrate_kernel_scale(s2: pd.DataFrame, base_dispersion: VectorizedDispersi
             v_ms=float(sub["v_wind"].iloc[0]),
             pblh_m=float(sub["pblh_filled"].iloc[0]),
             timestamp_utc=pd.Timestamp(ts),
+            precip_mm_h=float(sub["precipitation"].iloc[0]) if has_precip else None,
+            target_ts_utc=pd.Timestamp(ts),
         )
         pred_sums.append(D.sum(axis=1))
         obs_sums.append(sub["delta_local_obs"].to_numpy(dtype=np.float64))
@@ -416,21 +748,21 @@ def calibrate_kernel_scale(s2: pd.DataFrame, base_dispersion: VectorizedDispersi
 
 
 def run_stage3_validation(city: str | None = None) -> dict[str, float]:
-    """Run calibration + Synthetic Twin + Mass Conservation + LOSO + Latency validation."""
+    """Run calibration + Synthetic Twin + Mass Conservation + Stage 3.5 Kriged LOSO + Latency."""
     cfg = get_airshed_config(city)
     s2 = pd.read_parquet(cfg.processed_dir / "stage2_decomposed.parquet")
     s2["timestamp_utc"] = pd.to_datetime(s2["timestamp_utc"], utc=True)
 
+    tracer_baselines = compute_city_tracer_baselines(s2)
     base_disp = VectorizedDispersionModel.from_processed_dir(city=cfg.city_name, kernel_calibration=1.0)
     calib = calibrate_kernel_scale(s2, base_disp, n_hours=100)
     dispersion = VectorizedDispersionModel.from_processed_dir(city=cfg.city_name, kernel_calibration=calib)
-    logger.info("Calibrated global dispersion kernel_calibration=%.4f", calib)
+    logger.info("Calibrated global dispersion kernel_calibration=%.4f (%s)", calib, cfg.city_name)
 
     twin = run_synthetic_twin_test(s2, dispersion)
-    loso = run_loso_and_mass_validation(s2, dispersion)
+    loso = run_loso_and_mass_validation(s2, dispersion, tracer_baselines=tracer_baselines)
 
-    # Single-point latency benchmark across 20 coordinates (12-frame strided 24h assimilation)
-    assimilator = BayesianMAPAssimilator(dispersion)
+    assimilator = BayesianMAPAssimilator(dispersion, tracer_baselines=tracer_baselines)
     ts_all = sorted(s2["timestamp_utc"].unique())
     win_ts = ts_all[-23::2]
     win_df = s2[s2["timestamp_utc"].isin(win_ts)].sort_values(["timestamp_utc", "station_id"])
@@ -450,10 +782,10 @@ def run_stage3_validation(city: str | None = None) -> dict[str, float]:
             query_pblh_m=float(last_row["pblh_filled"]),
             query_timestamp_utc=pd.Timestamp(win_ts[-1]),
             query_c_regional_prior=float(last_row["c_regional_pred"]),
+            query_precip_mm_h=float(last_row["precipitation"]) if "precipitation" in last_row else None,
         )
         latencies.append(res.latency_ms)
 
-    # Save Stage 3 calibrated parameters cleanly for Stage 4/5 and FastAPI startup
     cfg.artifacts_dir.mkdir(parents=True, exist_ok=True)
     np.savez(
         cfg.artifacts_dir / "stage3_params.npz",
@@ -461,6 +793,12 @@ def run_stage3_validation(city: str | None = None) -> dict[str, float]:
         sigma_obs=assimilator.sigma_obs,
         sector_prior_std=assimilator.sector_prior_std,
         regional_prior_std=assimilator.regional_prior_std,
+        krige_range_km=assimilator.krige_range_km,
+        krige_shrinkage=assimilator.krige_shrinkage,
+        no2_ref=tracer_baselines["no2_ref"],
+        so2_ref=tracer_baselines["so2_ref"],
+        co_ref=tracer_baselines["co_ref"],
+        pm_ratio_ref=tracer_baselines["pm_ratio_ref"],
     )
 
     summary = {

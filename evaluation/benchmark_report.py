@@ -25,6 +25,7 @@ from ml.stage4_surrogate.pmf_surrogate import (
 )
 from ml.stage5_explainability.uncertainty import (
     ConformalIntervalCalibrator,
+    _panel_regimes,
     validate_stage5_coverage_and_shap,
 )
 
@@ -43,6 +44,7 @@ def _compute_calibration_curve(
     panel = pd.read_parquet(cfg.processed_dir / "stage4_surrogate_panel.parquet")
     panel["timestamp_utc"] = pd.to_datetime(panel["timestamp_utc"], utc=True)
     panel = panel.sort_values(["timestamp_utc", "station_id"]).reset_index(drop=True)
+    regimes = _panel_regimes(panel)
     surr = PerSectorSurrogate.load(cfg.artifacts_dir / "stage4_surrogate.joblib")
 
     splits = list(rolling_origin_temporal_splits(panel["timestamp_utc"], n_splits=3, test_days=120, embargo_hours=48))
@@ -57,12 +59,16 @@ def _compute_calibration_curve(
     te_pred = fold_surr.predict_frame(panel.loc[te_mask])["total"].to_numpy()
     y_cal = panel.iloc[cal_idx]["target_total"].to_numpy()
     y_te = panel.loc[te_mask, "target_total"].to_numpy()
+    cal_reg = regimes[cal_idx] if regimes is not None else None
+    te_reg = regimes[te_mask] if regimes is not None else None
 
     nominal = []
     empirical = []
     for lvl in levels:
-        cal = ConformalIntervalCalibrator(target_alpha=1.0 - lvl, min_scale=1.5).fit(y_cal, cal_pred)
-        lo, hi = cal.predict_bounds(te_pred)
+        cal = ConformalIntervalCalibrator(target_alpha=1.0 - lvl, min_scale=1.5).fit(
+            y_cal, cal_pred, regimes=cal_reg
+        )
+        lo, hi = cal.predict_bounds(te_pred, regimes=te_reg)
         nominal.append(float(lvl))
         empirical.append(float(interval_coverage(y_te, lo, hi)))
 

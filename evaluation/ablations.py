@@ -12,7 +12,10 @@ from evaluation.splitters import leave_one_station_out_splits
 from ml.config import ROOT_DIR, get_airshed_config
 from ml.ingestion.spatial_index import latlon_to_local_km
 from ml.stage3_physics_bayes.dispersion_kernel import VectorizedDispersionModel
-from ml.stage3_physics_bayes.map_assimilator import BayesianMAPAssimilator
+from ml.stage3_physics_bayes.map_assimilator import (
+    BayesianMAPAssimilator,
+    SpatialResidualKriging,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -105,10 +108,28 @@ def run_ablation_benchmarks(
 
     s3_npz = np.load(art_dir / "stage3_params.npz")
     calib = float(s3_npz["kernel_calibration"])
+    krige_range = float(s3_npz["krige_range_km"]) if "krige_range_km" in s3_npz else 12.0
+    krige_shrink = float(s3_npz["krige_shrinkage"]) if "krige_shrinkage" in s3_npz else 0.85
+    tracer_baselines = (
+        {
+            "no2_ref": float(s3_npz["no2_ref"]),
+            "so2_ref": float(s3_npz["so2_ref"]),
+            "co_ref": float(s3_npz["co_ref"]),
+            "pm_ratio_ref": float(s3_npz["pm_ratio_ref"]),
+        }
+        if "no2_ref" in s3_npz
+        else None
+    )
     dispersion = VectorizedDispersionModel.from_processed_dir(
         processed_dir=proc_dir, city=cfg.city_name, kernel_calibration=calib
     )
-    assimilator = BayesianMAPAssimilator(dispersion)
+    assimilator = BayesianMAPAssimilator(
+        dispersion,
+        krige_range_km=krige_range,
+        krige_shrinkage=krige_shrink,
+        tracer_baselines=tracer_baselines,
+    )
+    city_reg_mean = float(s2["c_regional_pred"].mean()) if "c_regional_pred" in s2.columns else 20.6
 
     # Sample balanced timestamps across regimes from held-out final year (last 8,500 hours)
     ts_all = sorted(s2["timestamp_utc"].unique())
@@ -138,6 +159,7 @@ def run_ablation_benchmarks(
             win_ts = [*win_ts[:-1], target_ts]
         sub = s2[s2["timestamp_utc"].isin(win_ts)].sort_values(["timestamp_utc", "station_id"]).copy()
         d_blocks = []
+        has_precip = "precipitation" in sub.columns
         for ts, grp in sub.groupby("timestamp_utc", sort=True):
             d_blocks.append(
                 dispersion.transfer_matrix(
@@ -147,6 +169,8 @@ def run_ablation_benchmarks(
                     v_ms=float(grp["v_wind"].iloc[0]),
                     pblh_m=float(grp["pblh_filled"].iloc[0]),
                     timestamp_utc=pd.Timestamp(ts),
+                    precip_mm_h=float(grp["precipitation"].iloc[0]) if has_precip else None,
+                    target_ts_utc=pd.Timestamp(ts),
                 )
             )
         cached_windows.append((target_ts, sub, np.vstack(d_blocks)))
@@ -184,18 +208,35 @@ def run_ablation_benchmarks(
             naive_osm_pred = float(np.clip((_osm_feat_mat(te_slice) @ beta_osm)[0], 2.0, 400.0))
             naive_idw_pred = _naive_raw_idw_predict(sub, held_out, target_ts)
 
-            # 2. Prior-only forward transport (unit prior alpha=1 + static mean regional background 20.6)
-            prior_only_pred = float(D_all[is_te].sum() + 20.6)
+            # 2. Prior-only forward transport (unit prior alpha=1 + static city mean regional background)
+            prior_only_pred = float(D_all[is_te].sum() + city_reg_mean)
 
             # 3. Full 5-Stage Fusion (Stage 1 DAE + Stage 2 CWT/XGB + Stage 3 Bayesian MAP)
-            alpha_map, _ = assimilator.solve_map(
-                D_all[is_tr],
-                sub.loc[is_tr, "pm2_5_cleaned"].to_numpy(dtype=np.float64),
-                sub.loc[is_tr, "c_regional_pred"].to_numpy(dtype=np.float64),
-            )
+            sub_tr = sub.loc[is_tr]
+            y_tr = sub_tr["pm2_5_cleaned"].to_numpy(dtype=np.float64)
+            reg_tr = sub_tr["c_regional_pred"].to_numpy(dtype=np.float64)
+            alpha_map, _ = assimilator.solve_map(D_all[is_tr], y_tr, reg_tr)
             full_pred = float(
                 (D_all[is_te] @ alpha_map[:-1])[0] + alpha_map[-1] * float(te_row["c_regional_pred"])
             )
+
+            # 4. Stage 3.5 Mass-Conserving Ordinary Residual Kriging (fit strictly on non-held-out stations)
+            y_fit_tr = D_all[is_tr] @ alpha_map[:-1] + alpha_map[-1] * reg_tr
+            kriger = SpatialResidualKriging.fit_from_window_predictions(
+                station_ids=sub_tr["station_id"].astype(str).to_numpy(),
+                lats=sub_tr["latitude"].to_numpy(dtype=np.float64),
+                lons=sub_tr["longitude"].to_numpy(dtype=np.float64),
+                timestamps=sub_tr["timestamp_utc"].to_numpy(),
+                y_obs=y_tr,
+                y_fit=y_fit_tr,
+                target_ts=pd.Timestamp(target_ts),
+                ref_lat=cfg.center_lat,
+                ref_lon=cfg.center_lon,
+                range_km=assimilator.krige_range_km,
+                shrinkage=assimilator.krige_shrinkage,
+            )
+            e_hat, _ = kriger.predict(float(te_row["latitude"]), float(te_row["longitude"]))
+            kriged_pred = float(max(0.5, full_pred + e_hat))
 
             records.append(
                 {
@@ -207,21 +248,19 @@ def run_ablation_benchmarks(
                     "naive_raw_idw": naive_idw_pred,
                     "prior_only": prior_only_pred,
                     "full_5stage": full_pred,
+                    "stage3_5_kriged": kriged_pred,
                 }
             )
 
     res_df = pd.DataFrame(records)
     obs = res_df["obs"].to_numpy()
-    overall = {
-        model: chang_hanna_summary(obs, res_df[model].to_numpy())
-        for model in ("naive_osm", "naive_raw_idw", "prior_only", "full_5stage")
-    }
+    models_all = ("naive_osm", "naive_raw_idw", "prior_only", "full_5stage", "stage3_5_kriged")
+    overall = {model: chang_hanna_summary(obs, res_df[model].to_numpy()) for model in models_all}
     by_regime: dict[str, dict[str, dict[str, float]]] = {}
     for reg_name, grp in res_df.groupby("regime"):
         g_obs = grp["obs"].to_numpy()
         by_regime[str(reg_name)] = {
-            model: chang_hanna_summary(g_obs, grp[model].to_numpy())
-            for model in ("naive_osm", "prior_only", "full_5stage")
+            model: chang_hanna_summary(g_obs, grp[model].to_numpy()) for model in models_all
         }
 
     fac2_gain_pts = (overall["full_5stage"]["fac2"] - overall["naive_osm"]["fac2"]) * 100.0

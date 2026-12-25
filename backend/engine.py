@@ -147,6 +147,18 @@ def _point_in_ring(lat: float, lon: float, ring: list[list[float]] | None) -> bo
     return inside
 
 
+def _infer_regime(
+    ts_utc: pd.Timestamp | None, precip_mm_h: float | None, pblh_m: float
+) -> str:
+    month = int(ts_utc.month) if ts_utc is not None else 1
+    rain = float(precip_mm_h) if precip_mm_h is not None and np.isfinite(precip_mm_h) else 0.0
+    if month in (6, 7, 8, 9) or rain > 0.2:
+        return "monsoon"
+    if month in (11, 12, 1, 2) or pblh_m < 280.0:
+        return "winter_inversion"
+    return "normal"
+
+
 def _extract_upwind_culprits(
     lat: float,
     lon: float,
@@ -154,6 +166,7 @@ def _extract_upwind_culprits(
     point_sources_df: pd.DataFrame,
     firms_df: pd.DataFrame,
     limit: int = 4,
+    target_ts: pd.Timestamp | None = None,
 ) -> list[dict[str, Any]]:
     """Rank top Climate TRACE plants & FIRMS fires impacting (lat, lon) via plume footprint."""
     ring = (plume_geo.get("geometry") or {}).get("coordinates", [[]])[0]
@@ -199,38 +212,73 @@ def _extract_upwind_culprits(
             )
 
     if not firms_df.empty:
-        dx, dy = latlon_to_local_km(
-            firms_df["latitude"].to_numpy(dtype=np.float64),
-            firms_df["longitude"].to_numpy(dtype=np.float64),
-            ref_lat=lat,
-            ref_lon=lon,
-        )
-        dists = np.hypot(dx, dy)
-        near_idx = np.where(dists <= 55.0)[0]
-        for idx in near_idx:
-            row = firms_df.iloc[int(idx)]
-            d_km = float(dists[int(idx)])
-            r_lat = float(row["latitude"])
-            r_lon = float(row["longitude"])
-            in_plume = _point_in_ring(r_lat, r_lon, ring)
-            frp = float(row.get("frp", 5.0))
-            score = (4.0 if in_plume else 1.0) * math.log1p(frp * 4.0) / max(d_km, 0.8)
-            candidates.append(
-                (
-                    score,
-                    {
-                        "name": f"Active Fire ({row.get('acq_date', '7d NRT')})",
-                        "kind": "fire",
-                        "sector": "waste burning",
-                        "distance_km": round(d_km, 1),
-                        "bearing": _bearing_label(lat, lon, r_lat, r_lon),
-                        "inside_plume": in_plume,
-                        "intensity_label": f"{frp:.1f} MW FRP",
-                        "latitude": round(r_lat, 5),
-                        "longitude": round(r_lon, 5),
-                    },
+        f_sub = firms_df
+        fire_age_vec: np.ndarray | None = None
+        if target_ts is not None and "acq_date" in f_sub.columns:
+            t_ref = pd.Timestamp(target_ts)
+            if t_ref.tzinfo is None:
+                t_ref = t_ref.tz_localize("UTC")
+            date_s = f_sub["acq_date"].astype(str).str.strip()
+            if "acq_time" in f_sub.columns:
+                time_s = (
+                    f_sub["acq_time"]
+                    .astype(str)
+                    .str.replace(".0", "", regex=False)
+                    .str.strip()
+                    .str.zfill(4)
                 )
+                f_dt = pd.to_datetime(
+                    date_s + " " + time_s.str.slice(0, 2) + ":" + time_s.str.slice(2, 4),
+                    format="%Y-%m-%d %H:%M",
+                    utc=True,
+                    errors="coerce",
+                )
+            else:
+                f_dt = pd.to_datetime(date_s, utc=True, errors="coerce")
+            dt_h = (t_ref - f_dt).dt.total_seconds() / 3600.0
+            keep = f_dt.isna() | ((dt_h >= 0.0) & (dt_h <= 96.0))
+            if np.any(keep):
+                f_sub = f_sub.loc[keep]
+                fire_age_vec = dt_h.loc[keep].to_numpy(dtype=np.float64)
+            else:
+                f_sub = f_sub.iloc[0:0]
+
+        if not f_sub.empty:
+            dx, dy = latlon_to_local_km(
+                f_sub["latitude"].to_numpy(dtype=np.float64),
+                f_sub["longitude"].to_numpy(dtype=np.float64),
+                ref_lat=lat,
+                ref_lon=lon,
             )
+            dists = np.hypot(dx, dy)
+            near_idx = np.where(dists <= 55.0)[0]
+            for idx in near_idx:
+                row = f_sub.iloc[int(idx)]
+                d_km = float(dists[int(idx)])
+                r_lat = float(row["latitude"])
+                r_lon = float(row["longitude"])
+                in_plume = _point_in_ring(r_lat, r_lon, ring)
+                frp = float(row.get("frp", 5.0))
+                age_decay = 1.0
+                if fire_age_vec is not None and np.isfinite(fire_age_vec[int(idx)]):
+                    age_decay = math.exp(-max(0.0, float(fire_age_vec[int(idx)])) / 18.0)
+                score = (4.0 if in_plume else 1.0) * math.log1p(frp * 4.0) * age_decay / max(d_km, 0.8)
+                candidates.append(
+                    (
+                        score,
+                        {
+                            "name": f"Active Fire ({row.get('acq_date', '7d NRT')})",
+                            "kind": "fire",
+                            "sector": "waste burning",
+                            "distance_km": round(d_km, 1),
+                            "bearing": _bearing_label(lat, lon, r_lat, r_lon),
+                            "inside_plume": in_plume,
+                            "intensity_label": f"{frp:.1f} MW FRP",
+                            "latitude": round(r_lat, 5),
+                            "longitude": round(r_lon, 5),
+                        },
+                    )
+                )
 
     candidates.sort(key=lambda item: item[0], reverse=True)
     deduped: list[dict[str, Any]] = []
@@ -324,7 +372,20 @@ class CityContext:
 
         s3_path = art_dir / "stage3_params.npz"
         self.has_stage3 = s3_path.exists()
-        calib = float(np.load(s3_path)["kernel_calibration"]) if self.has_stage3 else 0.39
+        s3_npz = np.load(s3_path) if self.has_stage3 else None
+        calib = float(s3_npz["kernel_calibration"]) if s3_npz is not None else 0.39
+        krige_range = float(s3_npz["krige_range_km"]) if (s3_npz is not None and "krige_range_km" in s3_npz) else 12.0
+        krige_shrink = float(s3_npz["krige_shrinkage"]) if (s3_npz is not None and "krige_shrinkage" in s3_npz) else 0.85
+        tracer_baselines = (
+            {
+                "no2_ref": float(s3_npz["no2_ref"]),
+                "so2_ref": float(s3_npz["so2_ref"]),
+                "co_ref": float(s3_npz["co_ref"]),
+                "pm_ratio_ref": float(s3_npz["pm_ratio_ref"]),
+            }
+            if (s3_npz is not None and "no2_ref" in s3_npz)
+            else None
+        )
         self.dispersion = VectorizedDispersionModel(
             grid_df=self.grid_df,
             point_sources_df=self.point_sources_df,
@@ -332,7 +393,12 @@ class CityContext:
             city=self.cfg.city_name,
             kernel_calibration=calib,
         )
-        self.assimilator = BayesianMAPAssimilator(self.dispersion)
+        self.assimilator = BayesianMAPAssimilator(
+            self.dispersion,
+            krige_range_km=krige_range,
+            krige_shrinkage=krige_shrink,
+            tracer_baselines=tracer_baselines,
+        )
 
         s4_path = art_dir / "stage4_surrogate.joblib"
         self.surrogate = PerSectorSurrogate.load(s4_path) if s4_path.exists() else None
@@ -1238,6 +1304,8 @@ class AirshedEngine:
             u_f = float(w_k["u_wind"])
             v_f = float(w_k["v_wind"])
             pb_f = float(w_k["pblh_m"])
+            pr_f = float(w_k.get("precipitation", 0.0))
+            default_co = float(cams_aq[k_idx].get("co", 0.6)) if (cams_aq and k_idx < len(cams_aq)) else 0.6
             for r in frame_cleaned:
                 rows.append(
                     {
@@ -1248,10 +1316,13 @@ class AirshedEngine:
                         "u_wind": u_f,
                         "v_wind": v_f,
                         "pblh_filled": pb_f,
+                        "precipitation": pr_f,
                         "pm2_5_cleaned": float(r["pm2_5_repaired"]),
+                        "pm10": r.get("pm10"),
                         "c_regional_pred": c_reg_f,
                         "no2": r.get("no2") if r.get("no2") is not None else default_no2,
                         "so2": r.get("so2") if r.get("so2") is not None else default_so2,
+                        "co": r.get("co") if r.get("co") is not None else default_co,
                     }
                 )
         return pd.DataFrame(rows)
@@ -1320,6 +1391,7 @@ class AirshedEngine:
         v_ms = float(meteo_row["v_wind"])
         pblh_m = float(meteo_row["pblh_filled"])
         wind_spd = float(meteo_row["wind_speed_10m"])
+        precip_mm_h = float(meteo_row.get("precipitation", 0.0))
         wind_dir = float((math.degrees(math.atan2(-u_ms, -v_ms)) + 360.0) % 360.0)
         c_reg_prior = float(meteo_row["c_regional_pred"])
 
@@ -1333,6 +1405,7 @@ class AirshedEngine:
             query_timestamp_utc=target_ts,
             query_c_regional_prior=c_reg_prior,
             wind_history_uv=wind_history_uv,
+            query_precip_mm_h=precip_mm_h,
         )
 
         group_ug: dict[str, float] = {g: 0.0 for g in POLICY_GROUPS}
@@ -1345,9 +1418,20 @@ class AirshedEngine:
         if ctx.shap_explainer is not None:
             shap_drivers, _ = ctx.shap_explainer.explain_point(feat_row, top_k=3)
 
-        d_query_12 = ctx.dispersion.transfer_matrix(
-            [lat], [lon], u_ms=u_ms, v_ms=v_ms, pblh_m=pblh_m, timestamp_utc=target_ts
-        )[0]
+        d_query_12 = (
+            stage3_res.sector_d_12
+            if stage3_res.sector_d_12 is not None
+            else ctx.dispersion.transfer_matrix(
+                [lat],
+                [lon],
+                u_ms=u_ms,
+                v_ms=v_ms,
+                pblh_m=pblh_m,
+                timestamp_utc=target_ts,
+                precip_mm_h=precip_mm_h,
+                target_ts_utc=target_ts,
+            )[0]
+        )
         meteo_dict = {
             "u_wind": u_ms,
             "v_wind": v_ms,
@@ -1355,7 +1439,7 @@ class AirshedEngine:
             "pblh_filled": pblh_m,
             "temperature_2m": float(meteo_row.get("temperature_2m", 26.0)),
             "relative_humidity_2m": float(meteo_row.get("relative_humidity_2m", 60.0)),
-            "precipitation": float(meteo_row.get("precipitation", 0.0)),
+            "precipitation": precip_mm_h,
             "c_regional_pred": c_reg_prior,
         }
         self._put_cov_cache(
@@ -1378,6 +1462,8 @@ class AirshedEngine:
             cov_alpha=stage3_res.cov_alpha,
             sector_d_12=d_query_12,
             c_regional_prior=c_reg_prior,
+            krige_std_ug=stage3_res.krige_std_ug,
+            regime=_infer_regime(target_ts, precip_mm_h, pblh_m),
         )
         sankey_nodes, sankey_links = build_sankey_graph(
             group_ug, error_bands, shap_drivers, ctx.group_species_fracs
@@ -1393,7 +1479,12 @@ class AirshedEngine:
         }
         adv_summary, adv_action = _AQI_ADVISORIES.get(aqi_cat, _AQI_ADVISORIES["Moderate"])
         culprits = _extract_upwind_culprits(
-            lat, lon, stage3_res.upwind_plume_geojson, ctx.point_sources_df, ctx.firms_df
+            lat,
+            lon,
+            stage3_res.upwind_plume_geojson,
+            ctx.point_sources_df,
+            ctx.firms_df,
+            target_ts=target_ts,
         )
 
         return {
@@ -1471,12 +1562,13 @@ class AirshedEngine:
             v_ms = float(w_cur["v_wind"])
             wind_spd = float(w_cur["wind_speed_10m"])
             pblh_m = float(w_cur["pblh_m"])
+            precip_mm_h = float(w_cur.get("precipitation", 0.0))
             target_ts = pd.to_datetime(w_cur["timestamp_utc"], utc=True)
             h_slice = past_winds[max(0, w_idx - 11) : w_idx + 1]
             wind_history_uv = [(float(r["u_wind"]), float(r["v_wind"])) for r in h_slice]
         else:
             w_idx = 0
-            u_ms, v_ms, wind_spd, pblh_m = 1.6, -0.9, 1.84, 520.0
+            u_ms, v_ms, wind_spd, pblh_m, precip_mm_h = 1.6, -0.9, 1.84, 520.0, 0.0
             target_ts = pd.Timestamp.now(UTC).floor("h") - pd.Timedelta(hours=hours_ago)
             wind_history_uv = None
 
@@ -1603,6 +1695,7 @@ class AirshedEngine:
             query_timestamp_utc=target_ts,
             query_c_regional_prior=c_reg_prior,
             wind_history_uv=wind_history_uv,
+            query_precip_mm_h=precip_mm_h,
         )
 
         group_ug: dict[str, float] = {g: 0.0 for g in POLICY_GROUPS}
@@ -1641,9 +1734,20 @@ class AirshedEngine:
         for grp in POLICY_GROUPS:
             shap_drivers[grp] = base_drivers
 
-        d_query_12 = nat_disp.transfer_matrix(
-            [lat], [lon], u_ms=u_ms, v_ms=v_ms, pblh_m=pblh_m, timestamp_utc=target_ts
-        )[0]
+        d_query_12 = (
+            res.sector_d_12
+            if res.sector_d_12 is not None
+            else nat_disp.transfer_matrix(
+                [lat],
+                [lon],
+                u_ms=u_ms,
+                v_ms=v_ms,
+                pblh_m=pblh_m,
+                timestamp_utc=target_ts,
+                precip_mm_h=precip_mm_h,
+                target_ts_utc=target_ts,
+            )[0]
+        )
         meteo_dict = {
             "u_wind": u_ms,
             "v_wind": v_ms,
@@ -1651,7 +1755,7 @@ class AirshedEngine:
             "pblh_filled": pblh_m,
             "temperature_2m": 26.0,
             "relative_humidity_2m": 60.0,
-            "precipitation": 0.0,
+            "precipitation": precip_mm_h,
             "c_regional_pred": c_reg_prior,
         }
         self._put_cov_cache(
@@ -1670,7 +1774,12 @@ class AirshedEngine:
         )
 
         error_bands = compute_sankey_error_bands(
-            group_ug, cov_alpha=res.cov_alpha, sector_d_12=d_query_12, c_regional_prior=c_reg_prior
+            group_ug,
+            cov_alpha=res.cov_alpha,
+            sector_d_12=d_query_12,
+            c_regional_prior=c_reg_prior,
+            krige_std_ug=res.krige_std_ug,
+            regime=_infer_regime(target_ts, precip_mm_h, pblh_m),
         )
         sankey_nodes, sankey_links = build_sankey_graph(
             group_ug, error_bands, shap_drivers, _NATIONAL_GROUP_FRACS
@@ -1680,7 +1789,9 @@ class AirshedEngine:
         local_ug = max(0.0, total_ug - reg_ug)
         aqi, aqi_cat = compute_cpcb_pm25_aqi(total_ug)
         adv_summary, adv_action = _AQI_ADVISORIES.get(aqi_cat, _AQI_ADVISORIES["Moderate"])
-        culprits = _extract_upwind_culprits(lat, lon, res.upwind_plume_geojson, in_pts, in_fires)
+        culprits = _extract_upwind_culprits(
+            lat, lon, res.upwind_plume_geojson, in_pts, in_fires, target_ts=target_ts
+        )
         wind_dir = float((math.degrees(math.atan2(-u_ms, -v_ms)) + 360.0) % 360.0)
 
         return {
