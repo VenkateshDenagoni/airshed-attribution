@@ -34,6 +34,8 @@ export interface SankeyLink {
   drivers: DriverItem[];
 }
 
+export type PollutantKey = "pm2_5" | "pm10" | "no2" | "so2" | "o3" | "co";
+
 export interface UpwindCulprit {
   name: string;
   kind: "factory" | "fire" | string;
@@ -69,6 +71,7 @@ export interface AttributionResponse {
   v_wind: number;
   pblh_m: number;
   repaired_stations_count?: number;
+  ambient_readings?: Record<string, number | null>;
   advisory?: {
     health_impact?: string;
     recommended_action?: string;
@@ -119,7 +122,15 @@ export interface HealthResponse {
   available_timestamps: string[];
   live_cache_enabled: boolean;
   artifacts_loaded: Record<string, boolean>;
-  grid_heatmap: Array<{ midlong: number; midlat: number; pm2_5_tpy: number }>;
+  grid_heatmap: Array<{
+    midlong: number;
+    midlat: number;
+    pm2_5_tpy: number;
+    pm10_tpy?: number;
+    no2_tpy?: number;
+    so2_tpy?: number;
+    co_tpy?: number;
+  }>;
   stations: Array<{
     station_id: string;
     latitude: number;
@@ -207,6 +218,11 @@ export interface IndiaOverviewResponse {
     lon: number;
     pm2_5: number;
     dust: number;
+    pm10?: number;
+    no2?: number;
+    so2?: number;
+    o3?: number;
+    co?: number;
   }>;
   cities: IndiaCitySummary[];
   stations: IndiaStation[];

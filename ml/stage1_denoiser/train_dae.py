@@ -94,11 +94,30 @@ def build_aligned_panel(city: str | None = None) -> pd.DataFrame:
     merged = merged.rename(columns={"Station ID": "station_id", "Station Name": "station_name"})
     if not coords.empty:
         merged = merged.merge(coords, on="station_id", how="left")
+    if "City" in merged.columns:
+        missing_coords = merged["latitude"].isna()
+        is_core_city = merged["City"].map(cfg.matches_city_station)
+        merged = merged[~(missing_coords & (~is_core_city))].copy()
     merged["latitude"] = merged["latitude"].fillna(cfg.center_lat)
     merged["longitude"] = merged["longitude"].fillna(cfg.center_lon)
     merged["is_outer_ring"] = ~bbox_mask(cfg.city_bbox, merged, lon_col="longitude", lat_col="latitude")
+    outer_st = merged[merged["is_outer_ring"]][["station_id", "latitude", "longitude"]].drop_duplicates("station_id")
+    if len(outer_st) > 16:
+        dx_o, dy_o = latlon_to_local_km(
+            outer_st["latitude"].to_numpy(),
+            outer_st["longitude"].to_numpy(),
+            ref_lat=cfg.center_lat,
+            ref_lon=cfg.center_lon,
+        )
+        outer_st = outer_st.assign(_dist=np.hypot(dx_o, dy_o)).sort_values("_dist")
+        keep_outer = set(outer_st.head(16)["station_id"].astype(str))
+        merged = merged[(~merged["is_outer_ring"]) | (merged["station_id"].astype(str).isin(keep_outer))].copy()
 
-    merged = merged.sort_values(["timestamp_utc", "station_id"]).reset_index(drop=True)
+    merged = (
+        merged.sort_values(["timestamp_utc", "station_id"])
+        .drop_duplicates(["timestamp_utc", "station_id"], keep="last")
+        .reset_index(drop=True)
+    )
     out_dir = cfg.processed_dir
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / "training_features.parquet"

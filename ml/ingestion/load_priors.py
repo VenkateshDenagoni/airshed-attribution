@@ -79,6 +79,14 @@ def load_urbanemissions_grid(
     """Load UrbanEmissions 0.01 deg CSVs, interpolating 2018->2030 when target year > 2018."""
     cfg = get_airshed_config(city)
 
+    if ue_dir is None and not cfg.has_ue_archive:
+        from ml.ingestion.build_delhi_grid import build_delhi_ncr_grid
+
+        combined = build_delhi_ncr_grid(year=year)
+        if combined.isna().any().any():
+            raise ValueError("NaN values detected in generated Delhi NCR prior grid.")
+        return combined
+
     if ue_dir is not None:
         # Direct folder passed (e.g., unit test specifying 2018 folder)
         file_year = 2018 if (ue_dir / f"{cfg.ue_slug}_gridemi_2018_{sectors[0]}.csv").exists() else year

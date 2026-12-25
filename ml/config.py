@@ -41,6 +41,14 @@ class AirshedConfig:
     upwind_margin_deg: float = 1.5
     ue_year: int = 2018
     ue_release: str = "v2026.3"
+    cpcb_city_aliases: tuple[str, ...] = ()
+    has_ue_archive: bool = True
+
+    def matches_city_station(self, city_str: str | None) -> bool:
+        c = str(city_str or "").strip().lower()
+        return bool(c) and (
+            (self.cpcb_city_query in c) or any(alias in c for alias in self.cpcb_city_aliases)
+        )
 
     @property
     def upwind_bbox(self) -> BoundingBox:
@@ -154,16 +162,48 @@ CITY_REGISTRY: dict[str, AirshedConfig] = {
         center_lon=80.95,
         city_bbox=BoundingBox(min_lon=80.60, min_lat=26.55, max_lon=81.30, max_lat=27.15),
     ),
+    "delhi": AirshedConfig(
+        city_name="Delhi NCR",
+        ue_slug="delhi",
+        cpcb_city_query="delhi",
+        cpcb_city_aliases=(
+            "gurugram",
+            "gurgaon",
+            "faridabad",
+            "noida",
+            "greater noida",
+            "ghaziabad",
+            "bahadurgarh",
+            "manesar",
+        ),
+        camx_city_name="Delhi-NCR",
+        center_lat=28.6139,
+        center_lon=77.2090,
+        city_bbox=BoundingBox(min_lon=76.80, min_lat=28.25, max_lon=77.60, max_lat=28.95),
+        upwind_margin_deg=2.0,
+        has_ue_archive=False,
+    ),
+}
+
+_CITY_KEY_ALIASES: dict[str, str] = {
+    "delhi ncr": "delhi",
+    "delhi_ncr": "delhi",
+    "new delhi": "delhi",
+    "ncr": "delhi",
 }
 
 
 def get_airshed_config(city: str | None = None) -> AirshedConfig:
     """Resolve AirshedConfig from explicit ``city`` or AIRSHED_CITY environment variable."""
-    key = (city or os.getenv("AIRSHED_CITY", "Hyderabad")).strip().lower()
-    if key not in CITY_REGISTRY:
-        available = ", ".join(sorted(cfg.city_name for cfg in CITY_REGISTRY.values()))
-        raise ValueError(f"Unknown airshed city '{key}'. Configured cities: {available}")
-    return CITY_REGISTRY[key]
+    raw_key = (city or os.getenv("AIRSHED_CITY", "Hyderabad")).strip().lower()
+    key = _CITY_KEY_ALIASES.get(raw_key, raw_key)
+    if key in CITY_REGISTRY:
+        return CITY_REGISTRY[key]
+    for cfg in CITY_REGISTRY.values():
+        if cfg.city_name.lower() == raw_key or cfg.ue_slug == raw_key:
+            return cfg
+    available = ", ".join(sorted(cfg.city_name for cfg in CITY_REGISTRY.values()))
+    raise ValueError(f"Unknown airshed city '{raw_key}'. Configured cities: {available}")
 
 
 def list_trained_cities() -> list[str]:

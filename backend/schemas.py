@@ -66,6 +66,7 @@ class AttributionResponse(BaseModel):
     v_wind: float
     pblh_m: float
     repaired_stations_count: int = 0
+    ambient_readings: dict[str, float | None] = Field(default_factory=dict)
     advisory: dict[str, str] = Field(default_factory=dict)
     upwind_culprits: list[dict[str, Any]] = Field(default_factory=list)
     sector_shares_ug: dict[str, float]

@@ -7,6 +7,7 @@ import {
   type AttributionResponse,
   type HealthResponse,
   type IndiaOverviewResponse,
+  type PollutantKey,
   type SankeyLink,
   type SimulateResponse,
 } from "./api/client";
@@ -37,9 +38,10 @@ const QUICK_DESTINATIONS: Array<{
   { label: "All India", lat: 21.8, lon: 79.0, zoom: 5 },
   { label: "Hyderabad", cityKey: "hyderabad", lat: 17.45, lon: 78.45, zoom: 11 },
   { label: "Bengaluru", cityKey: "bengaluru", lat: 12.97, lon: 77.59, zoom: 11 },
+  { label: "Chennai", cityKey: "chennai", lat: 13.0827, lon: 80.2707, zoom: 11 },
   { label: "Kolkata", cityKey: "kolkata", lat: 22.5726, lon: 88.3639, zoom: 10 },
   { label: "Mumbai", cityKey: "mumbai", lat: 19.076, lon: 72.8777, zoom: 10 },
-  { label: "Delhi", lat: 28.6139, lon: 77.209, zoom: 10 },
+  { label: "Delhi", cityKey: "delhi ncr", lat: 28.6139, lon: 77.209, zoom: 10 },
 ];
 
 function formatUtcShort(iso: string): string {
@@ -65,6 +67,7 @@ function mixingLabel(pblhM?: number): string {
 export function App() {
   const [dataMode, setDataMode] = useState<"live" | "historical">("live");
   const [hoursAgo, setHoursAgo] = useState<number>(0);
+  const [mapPollutant, setMapPollutant] = useState<PollutantKey>("pm2_5");
   const [cityQuery, setCityQuery] = useState<string>("");
   const [showSearchMenu, setShowSearchMenu] = useState<boolean>(false);
   const [isIndiaOverviewView, setIsIndiaOverviewView] = useState<boolean>(true);
@@ -232,15 +235,15 @@ export function App() {
     multipliers,
   ]);
 
-  const trainedSet = useMemo(
-    () =>
-      new Set(
-        (indiaOverview?.cities ?? [])
-          .filter((c) => c.trained)
-          .map((c) => c.city.toLowerCase())
-      ),
-    [indiaOverview]
-  );
+  const trainedSet = useMemo(() => {
+    const s = new Set(
+      (indiaOverview?.cities ?? [])
+        .filter((c) => c.trained)
+        .map((c) => c.city.toLowerCase())
+    );
+    if (s.has("delhi ncr")) s.add("delhi");
+    return s;
+  }, [indiaOverview]);
 
   const searchMatches = useMemo(() => {
     const q = cityQuery.trim().toLowerCase();
@@ -489,7 +492,7 @@ export function App() {
             <span>
               {isPolicyActive
                 ? `Scenario PM2.5${isIndiaOverviewView && attribution ? ` · ${attribution.city}` : ""}`
-                : `Receptor PM2.5${isIndiaOverviewView && attribution ? ` · ${attribution.city}` : ""}`}
+                : `PM2.5 Attribution${isIndiaOverviewView && attribution ? ` · ${attribution.city}` : ""}`}
             </span>
             {aqiNum != null && (
               <span className={`aqi-chip ${aqiBadgeClass(aqiNum)}`}>
@@ -500,6 +503,24 @@ export function App() {
           <div className="metric-value">
             {pm25Num != null ? `${pm25Num.toFixed(1)} µg/m³` : isLoadingAttr ? "Syncing live…" : "—"}
           </div>
+          {mapPollutant !== "pm2_5" && attribution?.ambient_readings?.[mapPollutant] != null ? (
+            <div className="metric-sub">
+              Map Ambient {mapPollutant.toUpperCase()}:{" "}
+              {Number(attribution.ambient_readings[mapPollutant]).toFixed(mapPollutant === "co" ? 2 : 1)}{" "}
+              {mapPollutant === "co" ? "mg/m³" : "µg/m³"}
+            </div>
+          ) : attribution?.ambient_readings ? (
+            <div className="metric-sub">
+              {[
+                attribution.ambient_readings.pm10 != null ? `PM10 ${Math.round(attribution.ambient_readings.pm10)}` : null,
+                attribution.ambient_readings.no2 != null ? `NO₂ ${Math.round(attribution.ambient_readings.no2)}` : null,
+                attribution.ambient_readings.so2 != null ? `SO₂ ${Math.round(attribution.ambient_readings.so2)}` : null,
+                attribution.ambient_readings.co != null ? `CO ${Number(attribution.ambient_readings.co).toFixed(1)}` : null,
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+            </div>
+          ) : null}
         </div>
 
         <div className="metric-card">
@@ -557,10 +578,12 @@ export function App() {
           selectedLat={coords.lat}
           selectedLon={coords.lon}
           hoursAgo={hoursAgo}
+          pollutant={mapPollutant}
           scenarioDeltaPct={isPolicyActive && simulation ? simulation.delta_pct : 0}
           flyTarget={flyTarget}
           onSelectCoordinate={handleSelectCoord}
           onChangeHoursAgo={setHoursAgo}
+          onChangePollutant={setMapPollutant}
         />
 
         <div className="right-col">

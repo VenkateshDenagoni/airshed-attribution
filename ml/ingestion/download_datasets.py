@@ -29,30 +29,39 @@ CPCB_HOURLY_PARQUET_URL = (
 
 
 def get_pinned_downloads(cfg: AirshedConfig) -> list[tuple[str, Path]]:
-    return [
-        (cfg.ue_2018_url, RAW_DIR / "urbanemissions" / Path(cfg.ue_2018_url).name),
-        (cfg.ue_2030_url, RAW_DIR / "urbanemissions" / Path(cfg.ue_2030_url).name),
-        (
-            "https://zenodo.org/api/records/6919069/files/APnA_50airsheds_PM25_Source_Apportionment_CAMxOutputs.csv/content",
-            RAW_DIR / "urbanemissions" / "APnA_50airsheds_PM25_Source_Apportionment_CAMxOutputs.csv",
-        ),
-        (
-            "https://data.humdata.org/dataset/9189d34b-b23b-4722-859a-eb40d07b0aa4/resource/fbe31b42-6e78-4285-a46e-3ee47c768274/download/ind_pm2_5_source.csv",
-            RAW_DIR / "climate_trace" / "ind_pm2_5_source.csv",
-        ),
-        (
-            "https://firms.modaps.eosdis.nasa.gov/data/active_fire/noaa-20-viirs-c2/csv/J1_VIIRS_C2_South_Asia_7d.csv",
-            RAW_DIR / "firms_sat" / "J1_VIIRS_C2_South_Asia_7d.csv",
-        ),
-        (
-            "https://firms.modaps.eosdis.nasa.gov/data/active_fire/modis-c6.1/csv/MODIS_C6_1_South_Asia_7d.csv",
-            RAW_DIR / "firms_sat" / "MODIS_C6_1_South_Asia_7d.csv",
-        ),
-        (
-            "https://airquality.cpcb.gov.in/caaqms/iit_rss_feed_with_coordinates",
-            RAW_DIR / "cpcb_openaq" / "cpcb_live_snapshot.json",
-        ),
-    ]
+    downloads: list[tuple[str, Path]] = []
+    if cfg.has_ue_archive:
+        downloads.extend(
+            [
+                (cfg.ue_2018_url, RAW_DIR / "urbanemissions" / Path(cfg.ue_2018_url).name),
+                (cfg.ue_2030_url, RAW_DIR / "urbanemissions" / Path(cfg.ue_2030_url).name),
+            ]
+        )
+    downloads.extend(
+        [
+            (
+                "https://zenodo.org/api/records/6919069/files/APnA_50airsheds_PM25_Source_Apportionment_CAMxOutputs.csv/content",
+                RAW_DIR / "urbanemissions" / "APnA_50airsheds_PM25_Source_Apportionment_CAMxOutputs.csv",
+            ),
+            (
+                "https://data.humdata.org/dataset/9189d34b-b23b-4722-859a-eb40d07b0aa4/resource/fbe31b42-6e78-4285-a46e-3ee47c768274/download/ind_pm2_5_source.csv",
+                RAW_DIR / "climate_trace" / "ind_pm2_5_source.csv",
+            ),
+            (
+                "https://firms.modaps.eosdis.nasa.gov/data/active_fire/noaa-20-viirs-c2/csv/J1_VIIRS_C2_South_Asia_7d.csv",
+                RAW_DIR / "firms_sat" / "J1_VIIRS_C2_South_Asia_7d.csv",
+            ),
+            (
+                "https://firms.modaps.eosdis.nasa.gov/data/active_fire/modis-c6.1/csv/MODIS_C6_1_South_Asia_7d.csv",
+                RAW_DIR / "firms_sat" / "MODIS_C6_1_South_Asia_7d.csv",
+            ),
+            (
+                "https://airquality.cpcb.gov.in/caaqms/iit_rss_feed_with_coordinates",
+                RAW_DIR / "cpcb_openaq" / "cpcb_live_snapshot.json",
+            ),
+        ]
+    )
+    return downloads
 
 
 def sha256_file(path: Path) -> str:
@@ -89,6 +98,8 @@ def download_with_retry(url: str, dest: Path, force: bool = False) -> Path:
 
 def extract_archives(cfg: AirshedConfig | None = None) -> None:
     city_cfg = cfg or get_airshed_config()
+    if not city_cfg.has_ue_archive:
+        return
     targets = [
         (RAW_DIR / "urbanemissions" / Path(city_cfg.ue_2018_url).name, city_cfg.raw_ue_dir(2018)),
         (RAW_DIR / "urbanemissions" / Path(city_cfg.ue_2030_url).name, city_cfg.raw_ue_dir(2030)),
@@ -111,7 +122,7 @@ def _find_outer_ring_site_ids(cfg: AirshedConfig) -> list[str]:
     for st in raw.get("country", []):
         for city_obj in st.get("citiesInState", []):
             cid = str(city_obj.get("cityId", "")).lower()
-            if cfg.cpcb_city_query in cid:
+            if cfg.matches_city_station(cid):
                 continue
             for s in city_obj.get("stationsInCity", []):
                 lat, lon = s.get("latitude"), s.get("longitude")
@@ -137,13 +148,16 @@ def extract_city_cpcb_hourly(city: str | None = None, start_date: str = "2022-01
         quoted = ", ".join(f"'{sid}'" for sid in outer_ids)
         outer_clause = f' OR "Station ID" IN ({quoted})'
 
+    terms = [cfg.cpcb_city_query, *cfg.cpcb_city_aliases]
+    city_likes = " OR ".join(f"lower(\"City\") LIKE '%{t}%'" for t in terms)
+
     con = duckdb.connect()
     con.execute("INSTALL httpfs; LOAD httpfs;")
     query = f"""
         COPY (
             SELECT *
             FROM read_parquet('{CPCB_HOURLY_PARQUET_URL}')
-            WHERE (lower("City") LIKE '%{cfg.cpcb_city_query}%'{outer_clause})
+            WHERE ({city_likes}{outer_clause})
               AND "Timestamp" >= TIMESTAMP '{start_date} 00:00:00'
             ORDER BY "Station ID", "Timestamp"
         ) TO '{out_path.as_posix()}' (FORMAT PARQUET, COMPRESSION ZSTD)

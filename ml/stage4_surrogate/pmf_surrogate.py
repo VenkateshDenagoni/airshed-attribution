@@ -93,16 +93,39 @@ def load_camx_baseline_shares(city: str | None = None) -> dict[str, float]:
     camx_path = RAW_DIR / "urbanemissions" / "APnA_50airsheds_PM25_Source_Apportionment_CAMxOutputs.csv"
     df = pd.read_csv(camx_path)
     match = df[df["City"].str.lower() == cfg.camx_city_name.lower()]
-    if match.empty:
-        # Fallback to mean APnA profile if city is not listed explicitly
-        row = df.iloc[0]
-    else:
+    if not match.empty:
         row = match.iloc[0]
-
-    raw_shares: dict[str, float] = {}
-    for camx_col, grp in CAMX_COL_TO_GROUP.items():
-        val_str = str(row.get(camx_col, "0%")).strip().replace("%", "")
-        raw_shares[grp] = float(val_str) if val_str and val_str.lower() != "nan" else 0.0
+        raw_shares = {
+            grp: float(str(row.get(camx_col, "0%")).strip().replace("%", "") or 0.0)
+            for camx_col, grp in CAMX_COL_TO_GROUP.items()
+        }
+    elif cfg.ue_slug == "delhi":
+        # Weighted Indo-Gangetic Plain (IGP) urban blend adjusted for Delhi NCR traffic & road dust
+        igp_weights = {
+            "Lucknow": 0.25,
+            "Agra": 0.20,
+            "Kanpur": 0.15,
+            "Chandigarh-Patiala-Ambala": 0.20,
+            "Ludhiana-Phillaur": 0.20,
+        }
+        raw_shares = {grp: 0.0 for grp in POLICY_GROUPS}
+        for c_name, w in igp_weights.items():
+            sub = df[df["City"].str.lower() == c_name.lower()]
+            if sub.empty:
+                continue
+            r = sub.iloc[0]
+            for camx_col, grp in CAMX_COL_TO_GROUP.items():
+                v_str = str(r.get(camx_col, "0%")).strip().replace("%", "")
+                val = float(v_str) if v_str and v_str.lower() != "nan" else 0.0
+                raw_shares[grp] += w * val
+        raw_shares["transport"] += 3.0
+        raw_shares["dust"] += 2.0
+    else:
+        row = df.iloc[0]
+        raw_shares = {
+            grp: float(str(row.get(camx_col, "0%")).strip().replace("%", "") or 0.0)
+            for camx_col, grp in CAMX_COL_TO_GROUP.items()
+        }
 
     total = max(sum(raw_shares.values()), 1e-6)
     return {k: v / total for k, v in raw_shares.items()}

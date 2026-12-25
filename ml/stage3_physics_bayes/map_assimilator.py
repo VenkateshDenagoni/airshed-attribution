@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import time
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -204,6 +205,10 @@ class BayesianMAPAssimilator:
         self.tracer_baselines = dict(_DEFAULT_TRACER_BASELINES)
         if tracer_baselines:
             self.tracer_baselines.update(tracer_baselines)
+        self._window_cache: OrderedDict[
+            tuple[Any, ...],
+            tuple[np.ndarray, float, np.ndarray, float, SpatialResidualKriging | None, list[tuple[float, float]]],
+        ] = OrderedDict()
 
     def _prior_stds(self, n_sectors: int) -> np.ndarray:
         return np.concatenate(
@@ -364,67 +369,111 @@ class BayesianMAPAssimilator:
         if query_ts.tzinfo is None:
             query_ts = query_ts.tz_localize("UTC")
 
-        d_blocks = []
-        y_blocks = []
-        reg_blocks = []
-        st_ids_blocks = []
-        lats_blocks = []
-        lons_blocks = []
-        ts_blocks = []
-        hist_uv: list[tuple[float, float]] = []
         has_precip = "precipitation" in window_station_records.columns
-
-        for ts, grp in window_station_records.groupby("timestamp_utc", sort=True):
-            u_t = float(grp["u_wind"].iloc[0])
-            v_t = float(grp["v_wind"].iloc[0])
-            rain_t = float(grp["precipitation"].iloc[0]) if has_precip else None
-            hist_uv.append((u_t, v_t))
-            d_t = self.dispersion.transfer_matrix(
-                grp["latitude"].to_numpy(dtype=np.float64),
-                grp["longitude"].to_numpy(dtype=np.float64),
-                u_ms=u_t,
-                v_ms=v_t,
-                pblh_m=float(grp["pblh_filled"].iloc[0]),
-                timestamp_utc=pd.Timestamp(ts),
-                precip_mm_h=rain_t,
-                target_ts_utc=pd.Timestamp(ts),
-            )
-            d_blocks.append(d_t)
-            y_blocks.append(grp["pm2_5_cleaned"].to_numpy(dtype=np.float64))
-            reg_blocks.append(grp["c_regional_pred"].to_numpy(dtype=np.float64) * self.regional_bias_calibration)
-            st_ids_blocks.append(grp["station_id"].astype(str).to_numpy())
-            lats_blocks.append(grp["latitude"].to_numpy(dtype=np.float64))
-            lons_blocks.append(grp["longitude"].to_numpy(dtype=np.float64))
-            ts_blocks.extend([pd.Timestamp(ts)] * len(grp))
-
-        D_stack = np.vstack(d_blocks)
-        y_stack = np.concatenate(y_blocks)
-        reg_stack = np.concatenate(reg_blocks)
-
-        def _col_median(col: str) -> float | None:
-            if col not in window_station_records.columns:
-                return None
-            val = float(pd.to_numeric(window_station_records[col], errors="coerce").median())
-            return val if np.isfinite(val) else None
-
-        no2_mean = _col_median("no2")
-        so2_mean = _col_median("so2")
-        co_mean = _col_median("co")
-        pm10_mean = _col_median("pm10")
-        pm25_mean = _col_median("pm2_5_cleaned")
-
-        alpha_map, cov_alpha = self.solve_map(
-            D_stack,
-            y_stack,
-            reg_stack,
-            no2_mean=no2_mean,
-            so2_mean=so2_mean,
-            co_mean=co_mean,
-            pm10_mean=pm10_mean,
-            pm25_mean=pm25_mean,
+        n_win = len(window_station_records)
+        pm_arr = pd.to_numeric(window_station_records["pm2_5_cleaned"], errors="coerce").to_numpy(dtype=np.float64)
+        pm_sum = round(float(np.nansum(pm_arr)), 3) if n_win else 0.0
+        u0 = round(float(window_station_records["u_wind"].iloc[0]), 3) if n_win else 0.0
+        u1 = round(float(window_station_records["u_wind"].iloc[-1]), 3) if n_win else 0.0
+        v1 = round(float(window_station_records["v_wind"].iloc[-1]), 3) if n_win else 0.0
+        win_key = (
+            query_ts.isoformat(),
+            n_win,
+            pm_sum,
+            u0,
+            u1,
+            v1,
+            bool(use_kriging and self.krige_shrinkage > 0.0),
         )
-        alpha_loc = alpha_map[:-1]
-        alpha_reg = float(alpha_map[-1])
+        cached_win = self._window_cache.get(win_key)
+        if cached_win is not None:
+            self._window_cache.move_to_end(win_key)
+            alpha_loc, alpha_reg, cov_alpha, mass_residual_pct, kriger, hist_uv = cached_win
+        else:
+            d_blocks = []
+            y_blocks = []
+            reg_blocks = []
+            st_ids_blocks = []
+            lats_blocks = []
+            lons_blocks = []
+            ts_blocks = []
+            hist_uv = []
+
+            for ts, grp in window_station_records.groupby("timestamp_utc", sort=True):
+                u_t = float(grp["u_wind"].iloc[0])
+                v_t = float(grp["v_wind"].iloc[0])
+                rain_t = float(grp["precipitation"].iloc[0]) if has_precip else None
+                hist_uv.append((u_t, v_t))
+                d_t = self.dispersion.transfer_matrix(
+                    grp["latitude"].to_numpy(dtype=np.float64),
+                    grp["longitude"].to_numpy(dtype=np.float64),
+                    u_ms=u_t,
+                    v_ms=v_t,
+                    pblh_m=float(grp["pblh_filled"].iloc[0]),
+                    timestamp_utc=pd.Timestamp(ts),
+                    precip_mm_h=rain_t,
+                    target_ts_utc=pd.Timestamp(ts),
+                )
+                d_blocks.append(d_t)
+                y_blocks.append(grp["pm2_5_cleaned"].to_numpy(dtype=np.float64))
+                reg_blocks.append(
+                    grp["c_regional_pred"].to_numpy(dtype=np.float64) * self.regional_bias_calibration
+                )
+                st_ids_blocks.append(grp["station_id"].astype(str).to_numpy())
+                lats_blocks.append(grp["latitude"].to_numpy(dtype=np.float64))
+                lons_blocks.append(grp["longitude"].to_numpy(dtype=np.float64))
+                ts_blocks.extend([pd.Timestamp(ts)] * len(grp))
+
+            D_stack = np.vstack(d_blocks)
+            y_stack = np.concatenate(y_blocks)
+            reg_stack = np.concatenate(reg_blocks)
+
+            def _col_median(col: str) -> float | None:
+                if col not in window_station_records.columns:
+                    return None
+                val = float(pd.to_numeric(window_station_records[col], errors="coerce").median())
+                return val if np.isfinite(val) else None
+
+            alpha_map, cov_alpha = self.solve_map(
+                D_stack,
+                y_stack,
+                reg_stack,
+                no2_mean=_col_median("no2"),
+                so2_mean=_col_median("so2"),
+                co_mean=_col_median("co"),
+                pm10_mean=_col_median("pm10"),
+                pm25_mean=_col_median("pm2_5_cleaned"),
+            )
+            alpha_loc = alpha_map[:-1]
+            alpha_reg = float(alpha_map[-1])
+
+            y_fit_stack = D_stack @ alpha_loc + alpha_reg * reg_stack
+            valid_fit = np.isfinite(y_stack) & np.isfinite(y_fit_stack)
+            if np.any(valid_fit):
+                obs_mean = float(np.mean(y_stack[valid_fit]))
+                fit_mean = float(np.mean(y_fit_stack[valid_fit]))
+                mass_residual_pct = abs(fit_mean - obs_mean) / max(abs(obs_mean), 1e-6) * 100.0
+            else:
+                mass_residual_pct = 0.0
+
+            kriger = None
+            if use_kriging and self.krige_shrinkage > 0.0 and len(y_stack) >= 2:
+                kriger = SpatialResidualKriging.fit_from_window_predictions(
+                    station_ids=np.concatenate(st_ids_blocks),
+                    lats=np.concatenate(lats_blocks),
+                    lons=np.concatenate(lons_blocks),
+                    timestamps=ts_blocks,
+                    y_obs=y_stack,
+                    y_fit=y_fit_stack,
+                    target_ts=query_ts,
+                    ref_lat=self.dispersion.cfg.center_lat,
+                    ref_lon=self.dispersion.cfg.center_lon,
+                    range_km=self.krige_range_km,
+                    shrinkage=self.krige_shrinkage,
+                )
+            self._window_cache[win_key] = (alpha_loc, alpha_reg, cov_alpha, mass_residual_pct, kriger, hist_uv)
+            while len(self._window_cache) > 24:
+                self._window_cache.popitem(last=False)
 
         D_query = self.dispersion.transfer_matrix(
             [lat],
@@ -439,31 +488,9 @@ class BayesianMAPAssimilator:
         sector_ug = np.maximum(alpha_loc * D_query, 0.0)
         reg_ug = max(0.0, alpha_reg * float(query_c_regional_prior) * self.regional_bias_calibration)
 
-        y_fit_stack = D_stack @ alpha_loc + alpha_reg * reg_stack
-        valid_fit = np.isfinite(y_stack) & np.isfinite(y_fit_stack)
-        if np.any(valid_fit):
-            obs_mean = float(np.mean(y_stack[valid_fit]))
-            fit_mean = float(np.mean(y_fit_stack[valid_fit]))
-            mass_residual_pct = abs(fit_mean - obs_mean) / max(abs(obs_mean), 1e-6) * 100.0
-        else:
-            mass_residual_pct = 0.0
-
         krige_e = 0.0
         krige_std = 0.0
-        if use_kriging and self.krige_shrinkage > 0.0 and len(y_stack) >= 2:
-            kriger = SpatialResidualKriging.fit_from_window_predictions(
-                station_ids=np.concatenate(st_ids_blocks),
-                lats=np.concatenate(lats_blocks),
-                lons=np.concatenate(lons_blocks),
-                timestamps=ts_blocks,
-                y_obs=y_stack,
-                y_fit=y_fit_stack,
-                target_ts=query_ts,
-                ref_lat=self.dispersion.cfg.center_lat,
-                ref_lon=self.dispersion.cfg.center_lon,
-                range_km=self.krige_range_km,
-                shrinkage=self.krige_shrinkage,
-            )
+        if kriger is not None:
             krige_e, krige_std = kriger.predict(lat, lon)
             y_loc_3 = float(np.sum(sector_ug))
             y_tot_3 = y_loc_3 + reg_ug

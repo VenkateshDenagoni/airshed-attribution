@@ -487,7 +487,7 @@ async def fetch_live_cpcb_stations(
     """Fetch live readings for all CPCB/SPCB stations in the configured city (cached 45 min)."""
     cfg = get_airshed_config(city)
     all_stations = await fetch_live_cpcb_all_india(cache=cache, force_refresh=force_refresh)
-    return [s for s in all_stations if cfg.cpcb_city_query in str(s.get("city", "")).lower()]
+    return [s for s in all_stations if cfg.matches_city_station(str(s.get("city", "")))]
 
 
 async def fetch_live_cpcb_hyderabad(
@@ -603,16 +603,18 @@ async def fetch_openmeteo_past_winds(
     past_days: int = 1,
     cache: SQLiteTTLCache | None = None,
 ) -> list[dict[str, Any]]:
-    """Fetch trailing 24-48h hourly Open-Meteo winds & PBLH at any coordinate in India."""
+    """Fetch trailing 24-48h hourly Open-Meteo winds & PBLH quantized cleanly at 0.1 deg."""
     ttl_cache = cache or SQLiteTTLCache()
-    cache_key = f"openmeteo_past_winds:{lat:.2f}:{lon:.2f}:{past_days}"
+    q_lat = round(float(lat), 1)
+    q_lon = round(float(lon), 1)
+    cache_key = f"openmeteo_past_winds:{q_lat:.1f}:{q_lon:.1f}:{past_days}"
     cached = ttl_cache.get(cache_key)
     if cached is not None:
         return cached
 
     params = {
-        "latitude": round(lat, 3),
-        "longitude": round(lon, 3),
+        "latitude": q_lat,
+        "longitude": q_lon,
         "past_days": past_days,
         "forecast_days": 1,
         "hourly": (
@@ -668,16 +670,18 @@ async def fetch_openmeteo_air_quality(
     past_days: int = 1,
     cache: SQLiteTTLCache | None = None,
 ) -> list[dict[str, Any]]:
-    """Fetch free CAMS hourly PM2.5, PM10, dust, NO2, SO2, O3, and CO (mg/m^3)."""
+    """Fetch free CAMS hourly PM2.5, PM10, dust, NO2, SO2, O3, and CO (mg/m^3) quantized at 0.25 deg."""
     ttl_cache = cache or SQLiteTTLCache()
-    cache_key = f"openmeteo_aq:{lat:.2f}:{lon:.2f}:{past_days}"
+    q_lat = round(float(lat) * 4.0) / 4.0
+    q_lon = round(float(lon) * 4.0) / 4.0
+    cache_key = f"openmeteo_aq:{q_lat:.2f}:{q_lon:.2f}:{past_days}"
     cached = ttl_cache.get(cache_key)
     if cached is not None:
         return cached
 
     params = {
-        "latitude": round(lat, 3),
-        "longitude": round(lon, 3),
+        "latitude": round(q_lat, 3),
+        "longitude": round(q_lon, 3),
         "past_days": past_days,
         "forecast_days": 1,
         "hourly": "pm2_5,pm10,dust,nitrogen_dioxide,sulphur_dioxide,ozone,carbon_monoxide",
@@ -721,20 +725,23 @@ async def fetch_openmeteo_air_quality(
     return rows
 
 
+INDIA_ENV_GRID_CACHE_KEY = "india_env_grid:8x8:v2"
+
+
 async def fetch_india_wind_and_cams_grid(
     cache: SQLiteTTLCache | None = None,
     force_refresh: bool = False,
 ) -> dict[str, Any]:
-    """Fetch 6x6 gridded live wind (u, v) and CAMS (pm2_5, dust) over India in 2 batch requests."""
+    """Fetch 8x8 gridded live wind, PBLH, rain, and multi-pollutant CAMS over India in 2 requests."""
     ttl_cache = cache or SQLiteTTLCache()
-    cache_key = "india_env_grid:6x6"
+    cache_key = INDIA_ENV_GRID_CACHE_KEY
     if not force_refresh:
         cached = ttl_cache.get(cache_key)
         if cached is not None:
             return cached
 
-    lats = np.round(np.linspace(8.0, 34.5, 6), 2).tolist()
-    lons = np.round(np.linspace(69.0, 95.0, 6), 2).tolist()
+    lats = np.round(np.linspace(7.5, 35.5, 8), 2).tolist()
+    lons = np.round(np.linspace(68.5, 96.0, 8), 2).tolist()
     pt_lats = [la for la in lats for _ in lons]
     pt_lons = [lo for _ in lats for lo in lons]
     lats_str = ",".join(str(v) for v in pt_lats)
@@ -765,36 +772,94 @@ async def fetch_india_wind_and_cams_grid(
     for k_idx in hist_indices:
         fu: list[float] = []
         fv: list[float] = []
+        fpbl: list[float] = []
+        frain: list[float] = []
         fpm: list[float] = []
+        fpm10: list[float] = []
         fdu: list[float] = []
+        fno2: list[float] = []
+        fso2: list[float] = []
+        fo3: list[float] = []
+        fco: list[float] = []
         for idx in range(len(pt_lats)):
             wh = w_items[idx].get("hourly", {}) if idx < len(w_items) else {}
             ws_list = wh.get("wind_speed_10m", [1.5])
             wd_list = wh.get("wind_direction_10m", [180.0])
+            pb_list = wh.get("boundary_layer_height", [500.0])
+            rn_list = wh.get("precipitation", [0.0])
             ws = float(ws_list[k_idx] if k_idx < len(ws_list) and ws_list[k_idx] is not None else 1.5)
             wd = float(wd_list[k_idx] if k_idx < len(wd_list) and wd_list[k_idx] is not None else 180.0)
+            pb = float(pb_list[k_idx] if k_idx < len(pb_list) and pb_list[k_idx] is not None else 500.0)
+            rn = float(rn_list[k_idx] if k_idx < len(rn_list) and rn_list[k_idx] is not None else 0.0)
             rad = np.deg2rad(wd)
             fu.append(round(float(-ws * np.sin(rad)), 2))
             fv.append(round(float(-ws * np.cos(rad)), 2))
+            fpbl.append(round(pb, 0))
+            frain.append(round(rn, 2))
 
             aqh = aq_items[idx].get("hourly", {}) if idx < len(aq_items) else {}
             pm_l = aqh.get("pm2_5", [20.0])
+            p10_l = aqh.get("pm10", [42.0])
             du_l = aqh.get("dust", [4.0])
+            n2_l = aqh.get("nitrogen_dioxide", [12.0])
+            s2_l = aqh.get("sulphur_dioxide", [6.0])
+            o3_l = aqh.get("ozone", [35.0])
+            co_l = aqh.get("carbon_monoxide", [520.0])
             aq_k = min(k_idx, max(len(pm_l) - 1, 0))
-            pm_v = float(pm_l[aq_k] if aq_k < len(pm_l) and pm_l[aq_k] is not None else 20.0)
-            du_v = float(du_l[aq_k] if aq_k < len(du_l) and du_l[aq_k] is not None else 4.0)
-            fpm.append(round(pm_v, 1))
-            fdu.append(round(du_v, 1))
+            fpm.append(round(float(pm_l[aq_k] if aq_k < len(pm_l) and pm_l[aq_k] is not None else 20.0), 1))
+            fpm10.append(round(float(p10_l[aq_k] if aq_k < len(p10_l) and p10_l[aq_k] is not None else 42.0), 1))
+            fdu.append(round(float(du_l[aq_k] if aq_k < len(du_l) and du_l[aq_k] is not None else 4.0), 1))
+            fno2.append(round(float(n2_l[aq_k] if aq_k < len(n2_l) and n2_l[aq_k] is not None else 12.0), 1))
+            fso2.append(round(float(s2_l[aq_k] if aq_k < len(s2_l) and s2_l[aq_k] is not None else 6.0), 1))
+            fo3.append(round(float(o3_l[aq_k] if aq_k < len(o3_l) and o3_l[aq_k] is not None else 35.0), 1))
+            co_ug = float(co_l[aq_k] if aq_k < len(co_l) and co_l[aq_k] is not None else 520.0)
+            fco.append(round(co_ug / 1000.0, 3))
+
         ts_lbl = str(ref_times[k_idx]) + ":00+00:00" if k_idx < len(ref_times) else now_iso
-        hourly_frames.append({"timestamp_utc": ts_lbl, "u": fu, "v": fv, "pm2_5": fpm, "dust": fdu})
+        hourly_frames.append(
+            {
+                "timestamp_utc": ts_lbl,
+                "u": fu,
+                "v": fv,
+                "pblh_m": fpbl,
+                "precipitation": frain,
+                "pm2_5": fpm,
+                "pm10": fpm10,
+                "dust": fdu,
+                "no2": fno2,
+                "so2": fso2,
+                "o3": fo3,
+                "co": fco,
+            }
+        )
 
     if hourly_frames:
         last_f = hourly_frames[-1]
         u_vals = last_f["u"]
         v_vals = last_f["v"]
         cams_pts = [
-            {"lat": la, "lon": lo, "pm2_5": pm_v, "dust": du_v}
-            for la, lo, pm_v, du_v in zip(pt_lats, pt_lons, last_f["pm2_5"], last_f["dust"])
+            {
+                "lat": la,
+                "lon": lo,
+                "pm2_5": pm_v,
+                "pm10": p10_v,
+                "dust": du_v,
+                "no2": n2_v,
+                "so2": s2_v,
+                "o3": o3_v,
+                "co": co_v,
+            }
+            for la, lo, pm_v, p10_v, du_v, n2_v, s2_v, o3_v, co_v in zip(
+                pt_lats,
+                pt_lons,
+                last_f["pm2_5"],
+                last_f["pm10"],
+                last_f["dust"],
+                last_f["no2"],
+                last_f["so2"],
+                last_f["o3"],
+                last_f["co"],
+            )
         ]
 
     payload = {
@@ -824,7 +889,7 @@ async def asyncio_gather_text(
             "longitude": lons_str,
             "past_days": 1,
             "forecast_days": 1,
-            "hourly": "wind_speed_10m,wind_direction_10m",
+            "hourly": "wind_speed_10m,wind_direction_10m,boundary_layer_height,precipitation",
             "wind_speed_unit": "ms",
             "timezone": "UTC",
         },
@@ -837,7 +902,7 @@ async def asyncio_gather_text(
             "longitude": lons_str,
             "past_days": 1,
             "forecast_days": 1,
-            "hourly": "pm2_5,dust",
+            "hourly": "pm2_5,pm10,dust,nitrogen_dioxide,sulphur_dioxide,ozone,carbon_monoxide",
             "timezone": "UTC",
         },
     )

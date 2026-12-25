@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import math
+import os
 import time
 from collections import OrderedDict
 from datetime import UTC
@@ -17,6 +18,7 @@ import numpy as np
 import pandas as pd
 import torch
 import xgboost as xgb
+from scipy.spatial import cKDTree
 
 from ml.config import (
     CITY_REGISTRY,
@@ -27,6 +29,7 @@ from ml.config import (
 )
 from ml.ingestion.fetch_live import (
     CPCB_ALL_INDIA_CACHE_KEY,
+    INDIA_ENV_GRID_CACHE_KEY,
     SQLiteTTLCache,
     fetch_firms_recent,
     fetch_india_wind_and_cams_grid,
@@ -338,8 +341,11 @@ class CityContext:
         self.point_sources_df = pd.read_parquet(pts_path) if pts_path.exists() else pd.DataFrame()
         self.firms_df = pd.read_parquet(firms_path) if firms_path.exists() else pd.DataFrame()
 
+        agg_cols = [c for c in ("pm2_5_tpy", "pm10_tpy", "NO2", "SO2", "CO") if c in self.grid_df.columns]
         self.grid_heatmap = (
-            self.grid_df.groupby(["grid_id", "midlong", "midlat"], as_index=False)["pm2_5_tpy"].sum()
+            self.grid_df.groupby(["grid_id", "midlong", "midlat"], as_index=False)[agg_cols]
+            .sum()
+            .rename(columns={"NO2": "no2_tpy", "SO2": "so2_tpy", "CO": "co_tpy"})
         )
         self.grid_sector_piv = self.grid_df.pivot_table(
             index="grid_id", columns="sector", values="pm2_5_tpy", aggfunc="sum", fill_value=0.0
@@ -353,9 +359,14 @@ class CityContext:
         )
         self.group_species_fracs = self._compute_group_species_fractions()
 
-        s2_full = pd.read_parquet(s2_path)
+        ts_col_df = pd.read_parquet(s2_path, columns=["timestamp_utc"])
+        ts_all_dt = pd.to_datetime(ts_col_df["timestamp_utc"], utc=True)
+        cutoff = ts_all_dt.max() - pd.Timedelta(days=14)
+        try:
+            s2_full = pd.read_parquet(s2_path, filters=[("timestamp_utc", ">=", cutoff.to_pydatetime())])
+        except (TypeError, ValueError, OSError):
+            s2_full = pd.read_parquet(s2_path)
         s2_full["timestamp_utc"] = pd.to_datetime(s2_full["timestamp_utc"], utc=True)
-        cutoff = s2_full["timestamp_utc"].max() - pd.Timedelta(days=14)
         self.recent_panel = (
             s2_full[s2_full["timestamp_utc"] >= cutoff]
             .sort_values(["timestamp_utc", "station_id"])
@@ -647,7 +658,10 @@ class CityContext:
         den = obs_mask.astype(np.float64) @ self.dae_inv_w.T
         peer_idw_z = np.divide(num, np.maximum(den, 1e-6), out=np.zeros_like(num), where=den > 1e-6).astype(np.float32)
         masked_z = np.where(obs_mask, pm_z_obs, np.nan)
-        city_med_z = np.nan_to_num(np.nanmedian(masked_z, axis=1), nan=0.0).astype(np.float32)
+        valid_counts = obs_mask.sum(axis=1)
+        city_med_z = np.zeros(n_tok, dtype=np.float32)
+        if np.any(valid_counts > 0):
+            city_med_z[valid_counts > 0] = np.nanmedian(masked_z[valid_counts > 0], axis=1).astype(np.float32)
         city_med_grid = np.broadcast_to(city_med_z[:, None], (n_tok, n_st))
 
         pm10_z = np.where(
@@ -997,6 +1011,12 @@ class AirshedEngine:
         ] = OrderedDict()
         self._india_ct_df: pd.DataFrame | None = None
         self._india_firms_df: pd.DataFrame | None = None
+        self._india_ct_tree: cKDTree | None = None
+        self._india_firms_tree: cKDTree | None = None
+        self._india_firms_src_id: int = -1
+        self._trained_cities_cache: list[str] = list_trained_cities()
+        self._repair_cache: OrderedDict[tuple[Any, ...], tuple[list[dict[str, Any]], list[str]]] = OrderedDict()
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self.get_city_context(self.default_city)
 
     def get_city_context(self, city: str | None = None) -> CityContext:
@@ -1007,7 +1027,7 @@ class AirshedEngine:
 
     def resolve_city_for_point(self, lat: float, lon: float) -> CityContext | None:
         """Auto-detect if (lat, lon) falls inside a trained high-res 0.01 deg airshed."""
-        for city_name in list_trained_cities():
+        for city_name in self._trained_cities_cache:
             cfg = get_airshed_config(city_name)
             expanded = cfg.city_bbox.expand(0.06)
             if (
@@ -1017,17 +1037,44 @@ class AirshedEngine:
                 return self.get_city_context(city_name)
         return None
 
+    async def preload_all_contexts(self) -> None:
+        """Background startup warmup loading all trained CityContexts and India spatial indices."""
+        try:
+            self._get_india_tables()
+            for city_name in self._trained_cities_cache:
+                self.get_city_context(city_name)
+                await asyncio.sleep(0)
+        except (OSError, RuntimeError, ValueError, KeyError) as exc:
+            logger.debug("Background context preload deferred: %s", exc)
+
     def _get_india_tables(self) -> tuple[pd.DataFrame, pd.DataFrame]:
         if self._india_ct_df is None:
+            pq_path = ROOT_DIR / "data" / "processed" / "india_point_sources.parquet"
             ct_path = ROOT_DIR / "data" / "raw" / "climate_trace" / "ind_pm2_5_source.csv"
-            if ct_path.exists():
+            if pq_path.exists():
+                self._india_ct_df = pd.read_parquet(pq_path)
+            elif ct_path.exists():
                 self._india_ct_df = load_climate_trace_sources(csv_path=ct_path, clip_to_city_ring=False)
+                pq_path.parent.mkdir(parents=True, exist_ok=True)
+                self._india_ct_df.to_parquet(pq_path, index=False)
             else:
                 self._india_ct_df = pd.DataFrame()
+            if not self._india_ct_df.empty:
+                ct_coords = np.column_stack(
+                    [
+                        self._india_ct_df["latitude"].to_numpy(dtype=np.float64) * 111.32,
+                        self._india_ct_df["longitude"].to_numpy(dtype=np.float64) * 100.0,
+                    ]
+                )
+                self._india_ct_tree = cKDTree(ct_coords)
 
         cached_fires = self._ttl_cache.get("firms_recent:all_india")
         if cached_fires:
-            self._india_firms_df = filter_df_inside_india(pd.DataFrame(cached_fires)).reset_index(drop=True)
+            sig = len(cached_fires) + hash(str(cached_fires[0].get("acq_date", "")))
+            if self._india_firms_df is None or sig != self._india_firms_src_id:
+                self._india_firms_df = filter_df_inside_india(pd.DataFrame(cached_fires)).reset_index(drop=True)
+                self._india_firms_src_id = sig
+                self._india_firms_tree = None
         elif self._india_firms_df is None:
             firms_dir = ROOT_DIR / "data" / "raw" / "firms_sat"
             if firms_dir.exists():
@@ -1038,7 +1085,34 @@ class AirshedEngine:
             else:
                 self._india_firms_df = pd.DataFrame()
 
+        if self._india_firms_df is not None and not self._india_firms_df.empty and self._india_firms_tree is None:
+            f_coords = np.column_stack(
+                [
+                    self._india_firms_df["latitude"].to_numpy(dtype=np.float64) * 111.32,
+                    self._india_firms_df["longitude"].to_numpy(dtype=np.float64) * 100.0,
+                ]
+            )
+            self._india_firms_tree = cKDTree(f_coords)
+
         return self._india_ct_df, self._india_firms_df
+
+    def _query_radius_km(self, df: pd.DataFrame, tree: cKDTree | None, lat: float, lon: float, radius_km: float = 95.0) -> pd.DataFrame:
+        if df.empty:
+            return pd.DataFrame()
+        if tree is not None:
+            cand_idx = tree.query_ball_point([lat * 111.32, lon * 100.0], r=radius_km * 1.18)
+            if not cand_idx:
+                return pd.DataFrame()
+            sub = df.iloc[cand_idx].copy()
+        else:
+            sub = df.copy()
+        dx, dy = latlon_to_local_km(
+            sub["latitude"].to_numpy(dtype=np.float64),
+            sub["longitude"].to_numpy(dtype=np.float64),
+            ref_lat=lat,
+            ref_lon=lon,
+        )
+        return sub[np.hypot(dx, dy) <= radius_km].copy()
 
     async def warmup_live_cycle(self) -> None:
         """Keep All-India CPCB, FIRMS, wind grid, CAMS AQ, and trained city meteo warm."""
@@ -1067,7 +1141,7 @@ class AirshedEngine:
         except (httpx.HTTPError, TimeoutError, json.JSONDecodeError, OSError) as exc:
             logger.debug("Poller FIRMS refresh deferred: %s", exc)
 
-        for city_name in list_trained_cities():
+        for city_name in self._trained_cities_cache:
             cfg = get_airshed_config(city_name)
             try:
                 await asyncio.wait_for(
@@ -1078,6 +1152,7 @@ class AirshedEngine:
                     ),
                     timeout=7.0,
                 )
+                await self.attribute(cfg.center_lat, cfg.center_lon, city=cfg.city_name, mode="live")
             except (httpx.HTTPError, TimeoutError, json.JSONDecodeError, OSError) as exc:
                 logger.debug("Poller city meteo warmup skipped for %s: %s", city_name, exc)
 
@@ -1171,6 +1246,19 @@ class AirshedEngine:
         if not raw_rows:
             return [], []
 
+        rep_key: tuple[Any, ...] | None = None
+        if ctx is None and len(raw_rows) >= 50:
+            rep_key = (
+                len(raw_rows),
+                str(raw_rows[0].get("timestamp_utc")),
+                str(raw_rows[-1].get("pm2_5")),
+                int(sum(1 for r in raw_rows if r.get("pm2_5") is not None)),
+            )
+            cached_rep = self._repair_cache.get(rep_key)
+            if cached_rep is not None:
+                self._repair_cache.move_to_end(rep_key)
+                return cached_rep
+
         keys = [str(r.get("station_id") or r.get("station_name") or "") for r in raw_rows]
         hist_df = self._ttl_cache.get_recent_station_history(keys, hours=24)
         stuck_keys: set[str] = set()
@@ -1244,6 +1332,11 @@ class AirshedEngine:
             item["pm2_5_repaired"] = round(pm_val, 2)
             item["status"] = "repaired" if needs_fix else "live"
             cleaned_rows.append(item)
+
+        if rep_key is not None:
+            self._repair_cache[rep_key] = (cleaned_rows, repaired_ids)
+            while len(self._repair_cache) > 8:
+                self._repair_cache.popitem(last=False)
 
         return cleaned_rows, repaired_ids
 
@@ -1346,16 +1439,112 @@ class AirshedEngine:
                 self._ttl_cache.set(CPCB_ALL_INDIA_CACHE_KEY, snaps)
             return snaps
 
+    def _interp_env_from_grid(
+        self, lat: float, lon: float
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Instantaneous bilinear interpolation from cached India env grid (zero HTTP latency)."""
+        env = self._ttl_cache.get(INDIA_ENV_GRID_CACHE_KEY) or self._ttl_cache.get("india_env_grid:6x6")
+        if not env:
+            return [], []
+        wg = env.get("wind_grid") or {}
+        lats = wg.get("lats") or []
+        lons = wg.get("lons") or []
+        frames = env.get("history") or []
+        if not lats or not lons or not frames:
+            return [], []
+
+        ny, nx = len(lats), len(lons)
+        fy = float(np.clip(((lat - lats[0]) / max(lats[-1] - lats[0], 1e-6)) * (ny - 1), 0.0, ny - 1))
+        fx = float(np.clip(((lon - lons[0]) / max(lons[-1] - lons[0], 1e-6)) * (nx - 1), 0.0, nx - 1))
+        y0, x0 = math.floor(fy), math.floor(fx)
+        y1, x1 = min(ny - 1, y0 + 1), min(nx - 1, x0 + 1)
+        dy, dx = fy - y0, fx - x0
+
+        def _bi(arr: list[float] | None, default: float) -> float:
+            if not arr or len(arr) < ny * nx:
+                return default
+            return float(
+                arr[y0 * nx + x0] * (1 - dx) * (1 - dy)
+                + arr[y0 * nx + x1] * dx * (1 - dy)
+                + arr[y1 * nx + x0] * (1 - dx) * dy
+                + arr[y1 * nx + x1] * dx * dy
+            )
+
+        winds_out: list[dict[str, Any]] = []
+        aq_out: list[dict[str, Any]] = []
+        for fr in frames:
+            ts = str(fr.get("timestamp_utc") or "")
+            u_v = _bi(fr.get("u"), 1.5)
+            v_v = _bi(fr.get("v"), -0.8)
+            winds_out.append(
+                {
+                    "timestamp_utc": ts,
+                    "u_wind": u_v,
+                    "v_wind": v_v,
+                    "wind_speed_10m": math.hypot(u_v, v_v),
+                    "pblh_m": _bi(fr.get("pblh_m"), 520.0),
+                    "temperature_2m": 26.0,
+                    "relative_humidity_2m": 60.0,
+                    "precipitation": _bi(fr.get("precipitation"), 0.0),
+                }
+            )
+            aq_out.append(
+                {
+                    "timestamp_utc": ts,
+                    "pm2_5": _bi(fr.get("pm2_5"), 32.0),
+                    "pm10": _bi(fr.get("pm10"), 64.0),
+                    "dust": _bi(fr.get("dust"), 7.0),
+                    "no2": _bi(fr.get("no2"), 16.0),
+                    "so2": _bi(fr.get("so2"), 7.0),
+                    "o3": _bi(fr.get("o3"), 38.0),
+                    "co": _bi(fr.get("co"), 0.65),
+                }
+            )
+        return winds_out, aq_out
+
+    def _lookup_cached_point_env(
+        self, lat: float, lon: float
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+        """Return (winds, aq, from_point_cache) from quantized cache or interpolated grid."""
+        q_w_lat, q_w_lon = round(float(lat), 1), round(float(lon), 1)
+        q_aq_lat, q_aq_lon = round(float(lat) * 4.0) / 4.0, round(float(lon) * 4.0) / 4.0
+        for days_try in (2, 1):
+            for w_k, aq_k in (
+                (f"openmeteo_past_winds:{q_w_lat:.1f}:{q_w_lon:.1f}:{days_try}", f"openmeteo_aq:{q_aq_lat:.2f}:{q_aq_lon:.2f}:{days_try}"),
+                (f"openmeteo_past_winds:{lat:.2f}:{lon:.2f}:{days_try}", f"openmeteo_aq:{lat:.2f}:{lon:.2f}:{days_try}"),
+            ):
+                cached_w = self._ttl_cache.get(w_k)
+                cached_aq = self._ttl_cache.get(aq_k)
+                if cached_w is not None and cached_aq is not None:
+                    return cached_w, cached_aq, True
+        grid_w, grid_aq = self._interp_env_from_grid(lat, lon)
+        if grid_w and grid_aq:
+            return grid_w, grid_aq, False
+        return [], [], False
+
     async def _acquire_point_env(
         self, lat: float, lon: float, mode: str
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        for days_try in (2, 1):
-            w_key = f"openmeteo_past_winds:{lat:.2f}:{lon:.2f}:{days_try}"
-            aq_key = f"openmeteo_aq:{lat:.2f}:{lon:.2f}:{days_try}"
-            cached_w = self._ttl_cache.get(w_key)
-            cached_aq = self._ttl_cache.get(aq_key)
-            if cached_w is not None and cached_aq is not None:
-                return cached_w, cached_aq
+        cached_w, cached_aq, exact_hit = self._lookup_cached_point_env(lat, lon)
+        if exact_hit:
+            return cached_w, cached_aq
+        if cached_w and cached_aq:
+            # Fast stale-while-revalidate: serve grid-interpolated env immediately and refine asynchronously.
+            if mode == "live" and os.getenv("AIRSHED_DISABLE_POLLER") != "1":
+                async def _bg_fetch() -> None:
+                    try:
+                        await asyncio.gather(
+                            fetch_openmeteo_past_winds(lat, lon, past_days=2, cache=self._ttl_cache),
+                            fetch_openmeteo_air_quality(lat, lon, past_days=2, cache=self._ttl_cache),
+                        )
+                    except (httpx.HTTPError, TimeoutError, OSError):
+                        pass
+
+                task = asyncio.create_task(_bg_fetch())
+                self._bg_tasks.add(task)
+                task.add_done_callback(self._bg_tasks.discard)
+            return cached_w, cached_aq
+
         if mode == "auto":
             return [], []
         try:
@@ -1368,10 +1557,8 @@ class AirshedEngine:
             )
             return w_res, aq_res
         except (httpx.HTTPError, TimeoutError, json.JSONDecodeError, OSError):
-            return (
-                self._ttl_cache.get(f"openmeteo_past_winds:{lat:.2f}:{lon:.2f}:1") or [],
-                self._ttl_cache.get(f"openmeteo_aq:{lat:.2f}:{lon:.2f}:1") or [],
-            )
+            cw, ca, _ = self._lookup_cached_point_env(lat, lon)
+            return cw, ca
 
     def _attribute_from_city_window(
         self,
@@ -1487,6 +1674,26 @@ class AirshedEngine:
             target_ts=target_ts,
         )
 
+        # Ambient multi-pollutant summary near receptor (cleanly separated from PM2.5 Sankey)
+        cur_slice = win_df[win_df["timestamp_utc"] == target_ts]
+        if cur_slice.empty:
+            cur_slice = win_df
+
+        def _ambient_med(col: str, nd: int = 1) -> float | None:
+            if col not in cur_slice.columns:
+                return None
+            val = float(pd.to_numeric(cur_slice[col], errors="coerce").median())
+            return round(val, nd) if np.isfinite(val) else None
+
+        ambient_readings = {
+            "pm2_5": round(total_ug, 1),
+            "pm10": _ambient_med("pm10", 1),
+            "no2": _ambient_med("no2", 1),
+            "so2": _ambient_med("so2", 1),
+            "o3": _ambient_med("o3", 1),
+            "co": _ambient_med("co", 2),
+        }
+
         return {
             "city": ctx.cfg.city_name,
             "resolution_tier": "airshed_0.01deg",
@@ -1510,6 +1717,7 @@ class AirshedEngine:
             "v_wind": round(v_ms, 2),
             "pblh_m": round(pblh_m, 1),
             "repaired_stations_count": repaired_count,
+            "ambient_readings": ambient_readings,
             "advisory": {"health_impact": adv_summary, "recommended_action": adv_action},
             "upwind_culprits": culprits,
             "sector_shares_ug": {k: round(v, 3) for k, v in group_ug.items()},
@@ -1534,25 +1742,8 @@ class AirshedEngine:
     ) -> dict[str, Any]:
         """Run universal live Gaussian + Bayesian MAP attribution anywhere inside India."""
         ct_df, firms_df = self._get_india_tables()
-        in_pts = pd.DataFrame()
-        if not ct_df.empty:
-            dx_c, dy_c = latlon_to_local_km(
-                ct_df["latitude"].to_numpy(dtype=np.float64),
-                ct_df["longitude"].to_numpy(dtype=np.float64),
-                ref_lat=lat,
-                ref_lon=lon,
-            )
-            in_pts = ct_df[np.hypot(dx_c, dy_c) <= 95.0].copy()
-
-        in_fires = pd.DataFrame()
-        if not firms_df.empty:
-            dx_f, dy_f = latlon_to_local_km(
-                firms_df["latitude"].to_numpy(dtype=np.float64),
-                firms_df["longitude"].to_numpy(dtype=np.float64),
-                ref_lat=lat,
-                ref_lon=lon,
-            )
-            in_fires = firms_df[np.hypot(dx_f, dy_f) <= 95.0].copy()
+        in_pts = self._query_radius_km(ct_df, self._india_ct_tree, lat, lon, 95.0)
+        in_fires = self._query_radius_km(firms_df, self._india_firms_tree, lat, lon, 95.0)
 
         # Select meteorological & CAMS AQ frame matching hours_ago
         if past_winds:
@@ -1793,6 +1984,25 @@ class AirshedEngine:
             lat, lon, res.upwind_plume_geojson, in_pts, in_fires, target_ts=target_ts
         )
         wind_dir = float((math.degrees(math.atan2(-u_ms, -v_ms)) + 360.0) % 360.0)
+        near_sub = [cleaned_sub[j] for j in range(min(5, len(cleaned_sub)))]
+        aq_now_row = cams_aq[min(w_idx, len(cams_aq) - 1)] if cams_aq else {}
+
+        def _nat_ambient(st_key: str, aq_key: str, fallback: float | None, nd: int = 1) -> float | None:
+            vals = [float(r[st_key]) for r in near_sub if r.get(st_key) is not None and np.isfinite(float(r[st_key]))]
+            if vals:
+                return round(float(np.median(vals)), nd)
+            if aq_key in aq_now_row and aq_now_row[aq_key] is not None:
+                return round(float(aq_now_row[aq_key]), nd)
+            return fallback
+
+        ambient_readings = {
+            "pm2_5": round(total_ug, 1),
+            "pm10": _nat_ambient("pm10", "pm10", None, 1),
+            "no2": _nat_ambient("no2", "no2", cams_no2, 1),
+            "so2": _nat_ambient("so2", "so2", cams_so2, 1),
+            "o3": _nat_ambient("ozone", "o3", None, 1),
+            "co": _nat_ambient("co", "co", None, 2),
+        }
 
         return {
             "city": location_label,
@@ -1817,6 +2027,7 @@ class AirshedEngine:
             "v_wind": round(v_ms, 2),
             "pblh_m": round(pblh_m, 1),
             "repaired_stations_count": len(repaired_ids),
+            "ambient_readings": ambient_readings,
             "advisory": {"health_impact": adv_summary, "recommended_action": adv_action},
             "upwind_culprits": culprits,
             "sector_shares_ug": {k: round(v, 3) for k, v in group_ug.items()},
@@ -1866,7 +2077,7 @@ class AirshedEngine:
             city_raw = [
                 r
                 for r in all_india
-                if ctx.cfg.cpcb_city_query in str(r.get("city", "")).lower()
+                if ctx.cfg.matches_city_station(str(r.get("city", "")))
             ]
             if len(city_raw) >= 2 and past_winds:
                 w_idx = max(0, len(past_winds) - 1 - hours_ago)
@@ -1962,7 +2173,7 @@ class AirshedEngine:
             target_ts = pd.Timestamp(ctx.available_timestamps[ts_pos])
 
         ts_idx = ctx.available_timestamps.index(target_ts)
-        start_idx = max(0, ts_idx - 22)
+        start_idx = max(0, ts_idx - 10)
         win_ts = ctx.available_timestamps[start_idx : ts_idx + 1 : 2]
         if target_ts not in win_ts:
             win_ts = [*win_ts[:-1], target_ts] if win_ts else [target_ts]
@@ -2020,16 +2231,7 @@ class AirshedEngine:
                         0,
                         min(72, round((pd.Timestamp.now(UTC).floor("h") - ts_req_dt).total_seconds() / 3600.0)),
                     )
-                pw = (
-                    self._ttl_cache.get(f"openmeteo_past_winds:{lat:.2f}:{lon:.2f}:2")
-                    or self._ttl_cache.get(f"openmeteo_past_winds:{lat:.2f}:{lon:.2f}:1")
-                    or []
-                )
-                aq = (
-                    self._ttl_cache.get(f"openmeteo_aq:{lat:.2f}:{lon:.2f}:2")
-                    or self._ttl_cache.get(f"openmeteo_aq:{lat:.2f}:{lon:.2f}:1")
-                    or []
-                )
+                pw, aq, _ = self._lookup_cached_point_env(lat, lon)
                 self._attribute_national(lat, lon, all_in, pw, aq, hours_ago_req, "live", t0)
                 cached = self._get_cov_cache(lat, lon, "__latest__", scope_slug="national")
                 assert cached is not None
@@ -2232,7 +2434,7 @@ class AirshedEngine:
         # Merge cached live status / repaired flags onto city stations when available
         live_all = self._ttl_cache.get(CPCB_ALL_INDIA_CACHE_KEY) or []
         city_live = [
-            r for r in live_all if ctx.cfg.cpcb_city_query in str(r.get("city", "")).lower()
+            r for r in live_all if ctx.cfg.matches_city_station(str(r.get("city", "")))
         ]
         stations_out = ctx.latest_stations
         if len(city_live) >= 2:
@@ -2267,7 +2469,7 @@ class AirshedEngine:
             "repaired_fraction": round(ctx.repaired_fraction, 4),
             "data_freshness_utc": pd.Timestamp(ctx.available_timestamps[-1]).isoformat(),
             "configured_cities": [c.city_name for c in CITY_REGISTRY.values()],
-            "trained_cities": list_trained_cities(),
+            "trained_cities": self._trained_cities_cache,
             "available_timestamps": [pd.Timestamp(t).isoformat() for t in ctx.available_timestamps[-72:]],
             "live_cache_enabled": True,
             "artifacts_loaded": {
@@ -2278,7 +2480,7 @@ class AirshedEngine:
                 "stage4_surrogate": ctx.surrogate is not None,
                 "stage5_shap": ctx.shap_explainer is not None,
             },
-            "grid_heatmap": ctx.grid_heatmap[["midlong", "midlat", "pm2_5_tpy"]].to_dict(orient="records"),
+            "grid_heatmap": ctx.grid_heatmap.drop(columns=["grid_id"]).to_dict(orient="records"),
             "stations": stations_out,
             "point_sources": pts,
             "firms_fires": fires,
@@ -2304,7 +2506,7 @@ class AirshedEngine:
                 if raw_stations:
                     self._ttl_cache.set(CPCB_ALL_INDIA_CACHE_KEY, raw_stations)
 
-        env_grid = self._ttl_cache.get("india_env_grid:6x6")
+        env_grid = self._ttl_cache.get(INDIA_ENV_GRID_CACHE_KEY) or self._ttl_cache.get("india_env_grid:6x6")
         if env_grid is None and force_refresh:
             try:
                 env_grid = await asyncio.wait_for(
@@ -2333,10 +2535,34 @@ class AirshedEngine:
             if frame.get("pm2_5") and lats_g and lons_g:
                 pt_lats = [la for la in lats_g for _ in lons_g]
                 pt_lons = [lo for _ in lats_g for lo in lons_g]
-                f_dus = frame.get("dust") or [4.0] * len(frame["pm2_5"])
+                n_pts = len(pt_lats)
+                f_dus = frame.get("dust") or [4.0] * n_pts
+                f_p10 = frame.get("pm10") or [None] * n_pts
+                f_no2 = frame.get("no2") or [None] * n_pts
+                f_so2 = frame.get("so2") or [None] * n_pts
+                f_o3 = frame.get("o3") or [None] * n_pts
+                f_co = frame.get("co") or [None] * n_pts
                 cams_points_out = [
-                    {"lat": la, "lon": lo, "pm2_5": pm_v, "dust": du_v}
-                    for la, lo, pm_v, du_v in zip(pt_lats, pt_lons, frame["pm2_5"], f_dus)
+                    {
+                        "lat": la,
+                        "lon": lo,
+                        "pm2_5": pm_v,
+                        "dust": du_v,
+                        **(
+                            {
+                                "pm10": p10_v,
+                                "no2": n2_v,
+                                "so2": s2_v,
+                                "o3": o3_v,
+                                "co": co_v,
+                            }
+                            if p10_v is not None
+                            else {}
+                        ),
+                    }
+                    for la, lo, pm_v, du_v, p10_v, n2_v, s2_v, o3_v, co_v in zip(
+                        pt_lats, pt_lons, frame["pm2_5"], f_dus, f_p10, f_no2, f_so2, f_o3, f_co
+                    )
                 ]
             if hours_ago > 0 and frame.get("pm2_5") and last_f.get("pm2_5"):
                 nat_cams_scale = float(
@@ -2399,7 +2625,7 @@ class AirshedEngine:
             matches = [
                 st
                 for st in stations_out
-                if cfg.cpcb_city_query in st["city"].lower() and st["pm2_5"] is not None
+                if cfg.matches_city_station(st["city"]) and st["pm2_5"] is not None
             ]
             mean_pm = float(np.mean([float(m["pm2_5"]) for m in matches])) if matches else None
             max_pm = float(np.max([float(m["pm2_5"]) for m in matches])) if matches else None

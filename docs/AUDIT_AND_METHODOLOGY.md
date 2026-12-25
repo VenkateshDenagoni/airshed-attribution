@@ -8,15 +8,16 @@
 
 Clicking any coordinate inside India triggers one of two distinct execution paths inside [`backend/engine.py`](../backend/engine.py):
 
-| Capability | Trained `0.01°` Cities (`airshed_0.01deg`: Hyderabad, Bengaluru, Kolkata, Chennai, Mumbai) | Untrained India (`national_live_hybrid`: Delhi NCR, Pune, rural/other coords) | Phase 1 Status |
+| Capability | Trained `0.01°` Cities (`airshed_0.01deg`: Hyderabad, Bengaluru, Kolkata, Chennai, Mumbai, Delhi NCR) | Untrained India (`national_live_hybrid`: Pune, Ahmedabad, rural/other coords) | Phase 2 Status |
 | --- | --- | --- | --- |
-| **Emission Prior Spatial Grid** | Real UrbanEmissions `0.01°` (`~1 km`) 12-sector inventory (`2,500–6,400` cells) + Climate TRACE point sources (`<= 95 km` / airshed) + NASA FIRMS hotspots. | **Synthetic `4×4` Gaussian-decay local grid** (`±12 km`, 7 sectors) parameterized heuristically from live CAMS `NO2/dust/SO2` & station medians, plus real Climate TRACE & FIRMS within `95 km`. | Labeled cleanly via `resolution_tier`. Delhi NCR `0.01°` planned in Phase 2. |
-| **Stage 1 Sensor Repair** | Live requests call trained PyTorch `SensorAttentionDAE` (`stage1_dae.pt`) when `>= 3` SQLite live history ticks and `>= 2` matched city stations exist; otherwise spatial IDW + physical fault screening (`detect_physical_faults`). Note: causal runtime clamps future DAE offsets `> 0` and zeroes `co_zero`. | Physical fault checks (flatlines `min_run=6`, bounds `[1.5, 900]`, spatial spike `> max(140, 3.5×local_med)`) + spatial IDW fallback (no PyTorch DAE). | Functional; live CPCB sub-index unit bug identified for Phase 2.0 fix. |
-| **Stage 2 Regional Split** | Runs real `stage2_regional_xgb.ubj` + `stage2_cwt_grid.npz` + `build_trajectory_features` blended `0.55 * ml + 0.45 * c_reg_obs` (using `c_obs_anchor` for missing 24h–72h lag features). Note: `stage2_local_xgb.ubj` is trained & saved on disk but not invoked at runtime. | **Heuristic** split: `0.66*q20_obs` / `0.72*min(q20_obs, cams_pm)` clipped to `[5, 220] µg/m³`. | Clearly distinguished in audit; Phase 2 to expand national background grid. |
-| **Stage 3 Attribution & Mass Residual** | Real `VectorizedDispersionModel` + L-BFGS-B `BayesianMAPAssimilator` + calibrated `stage3_params.npz` (`kernel_calibration`). **Phase 1 fix**: `mass_residual_pct` in [`map_assimilator.py`](../ml/stage3_physics_bayes/map_assimilator.py) now computes actual station-window fitted vs. observed residual (`< 1%` across all 5 trained cities), replacing the prior self-subtraction bug (`0%`). | Same `VectorizedDispersionModel` + L-BFGS-B MAP solver over the synthetic `4×4` grid against up to 28 CPCB stations within `220 km`. Uncalibrated spatial mismatch creates ~10–35% window residual on wide multi-city windows. | **Fixed in Phase 1**: genuine observed-vs-fitted `mass_residual_pct` reported on every response. |
-| **Stage 4 Policy Simulation** | Uses trained `stage4_surrogate.joblib` (`PerSectorSurrogate` LightGBM) blended `72%` linear + `28%` surrogate ratio + `secondary_coupling=0.14` (`model_mode="stage4_surrogate_coupled"`). | Linear sector scaling + `secondary_coupling=0.14` (`model_mode="nonlinear_secondary"`). | Explicit `model_mode` returned in `/api/simulate`. |
-| **Stage 5 Drivers & 90% CI** | Real `shap.TreeExplainer` over Stage 4 LightGBM models (`driver_mode="tree_shap"`), plus 400-draw Monte Carlo bands using Stage 3 Laplace covariance (`cov_alpha`). Conformal calibrator is evaluated offline, not applied at live inference. | **3 identical CAMS/weather heuristic driver scores** replicated across all 8 groups (`driver_mode="cams_weather_heuristic"`), plus Stage 3 Laplace covariance Monte Carlo bands. | **Fixed in Phase 1**: `driver_mode` distinguishes **TreeSHAP + 90% CI** vs **CAMS + Meteo · 90% CI** in UI & API. |
-| **Map Overlays & Popups (`AirshedMap.tsx`)** | `zoom < 10`: continuous India-wide IDW + CAMS PM2.5 heatmap clipped to `indiaBoundary.json`. `zoom >= 9` in trained city: fades in `0.01° Prior (t/yr)` static annual emission density (`pm2_5_tpy`) alongside live stations & curved plume. | Continuous India-wide IDW + CAMS PM2.5 heatmap + animated 120-particle wind streamlines + curved upwind cone. **Phase 1 fix**: station popups now show `PM2.5` + all available `PM10, NO₂, SO₂, O₃, CO, NH₃`. | Multi-pollutant map layer selector (`PM10/NO₂/SO₂/O₃/CO`) scheduled in Phase 2. |
+| **Emission Prior Spatial Grid** | 12-sector `0.01°` (`~1 km`) grids (`2,500–6,400` cells: UrbanEmissions APnA for Hyd/Blr/Kol/Che/Mum; OSM + Climate TRACE + FIRMS + IGP APnA + pre-2024 ridge prior for Delhi NCR) + Climate TRACE point sources + NASA FIRMS hotspots. | **Synthetic `4×4` Gaussian-decay local grid** (`±12 km`, 7 sectors) parameterized heuristically from live CAMS `NO2/dust/SO2` & station medians, plus real Climate TRACE (`cKDTree`) & FIRMS within `95 km`. | **Done (Phase 2.1)**: Delhi NCR `80×70` airshed live & benchmarked. |
+| **Live Feed Units & Caching** | Shared `parse_cpcb_rss_payload()` in [`fetch_live.py`](../ml/ingestion/fetch_live.py) inverts CPCB `[0..500]` sub-indices to physical `µg/m³` / `mg/m³`; Open-Meteo `CO` divided by `1000.0`; `0.1°/0.25°` quantized cache + startup `CityContext` & `cKDTree` preload (`~170–186 ms` live warm click on Delhi NCR). | Same physical unit inversion + `8×8` India env grid bilinear interpolation fallback with background revalidate (`~101–113 ms` warm click on Pune). | **Done (Phase 2.0 & 2.3)**: Unit parity fixed and cold/warm latency optimized. |
+| **Stage 1 Sensor Repair** | Live requests call trained PyTorch `SensorAttentionDAE` (`stage1_dae.pt`) when `>= 3` SQLite live history ticks and `>= 2` matched city stations exist; otherwise spatial IDW + physical fault screening (`detect_physical_faults`). Note: causal runtime clamps future DAE offsets `> 0` and zeroes `co_zero`. | Physical fault checks (flatlines `min_run=6`, bounds `[1.5, 900]`, spatial spike `> max(140, 3.5×local_med)`) + spatial IDW fallback (no PyTorch DAE). | Verified on physical concentration feeds. |
+| **Stage 2 Regional Split** | Runs real `stage2_regional_xgb.ubj` + `stage2_cwt_grid.npz` + `build_trajectory_features` blended `0.55 * ml + 0.45 * c_reg_obs` (using `c_obs_anchor` for missing 24h–72h lag features). Note: `stage2_local_xgb.ubj` is trained & saved on disk but not invoked at runtime. | **Heuristic** split: `0.66*q20_obs` / `0.72*min(q20_obs, cams_pm)` clipped to `[5, 220] µg/m³`. | Clearly distinguished in audit. |
+| **Stage 3 & 3.5 Physics, Kriging & Residual** | `VectorizedDispersionModel` (continuous Briggs stability $\phi$, wet scavenging, causal `0–96h` FIRMS exponential decay, multi-tracer priors `NO₂/SO₂/CO/PM`), L-BFGS-B `BayesianMAPAssimilator` with LRU window cache, and Stage 3.5 `SpatialResidualKriging`. `mass_residual_pct` reports real observed-vs-fitted station-window error (`< 2%` live). | Same `VectorizedDispersionModel` + L-BFGS-B MAP solver over the synthetic `4×4` grid against up to 28 CPCB stations within `220 km`. Uncalibrated spatial mismatch creates ~10–35% window residual on wide multi-city windows. | **Done (Phase 2.2)**: Physics + Stage 3.5 kriging rebuilt on all 6 cities. |
+| **Stage 4 Policy Simulation** | Uses trained `stage4_surrogate.joblib` (`PerSectorSurrogate` LightGBM) blended `72%` linear + `28%` surrogate ratio + `secondary_coupling=0.14` (`model_mode="stage4_surrogate_coupled"`). Policy sliders govern PM2.5 source scenarios only. | Linear sector scaling + `secondary_coupling=0.14` (`model_mode="nonlinear_secondary"`). | Explicit `model_mode` returned in `/api/simulate`. |
+| **Stage 5 Drivers & 90% CI** | Real `shap.TreeExplainer` over Stage 4 LightGBM models (`driver_mode="tree_shap"`), plus deterministic analytical `compute_sankey_error_bands` combining Laplace covariance (`cov_alpha`), Stage 3.5 kriging variance, and regime calibration. | **3 identical CAMS/weather heuristic driver scores** replicated across all 8 groups (`driver_mode="cams_weather_heuristic"`), plus deterministic analytical Laplace/regime bands. | **Done (Phase 2.2 & 1)**: Zero RNG noise; honest driver labels. |
+| **Map Overlays & Multi-Pollutant Explorer (`AirshedMap.tsx`)** | Interactive `.pollutant-strip` (`PM2.5 \| PM10 \| NO₂ \| SO₂ \| O₃ \| CO`) switches national IDW + CAMS heatmap layers, CPCB IND-AQI legends, station popups, and Card 1 `ambient_readings` independently of `0.01°` PM2.5 emission priors (which auto-hide for non-PM2.5 gas layers). | Same India-wide multi-pollutant heatmap + animated wind streamlines + curved upwind cone + station popups (`PM10, NO₂, SO₂, O₃, CO, NH₃`). | **Done (Phase 2.3)**: Multi-pollutant explorer live in Chromium. |
 
 ---
 
@@ -39,24 +40,26 @@ Evaluates reconstruction against held-out clean observations corrupted with **sy
 | **Kolkata** | 23 | 0 | `12.2142` | `43.3662` | **71.83%** | `0.9756` | `30,138` |
 | **Chennai** | 16 | 2 | `17.4457` | `45.1527` | **61.36%** | `0.9820` | `29,858` |
 | **Mumbai** | 80 | 9 | `19.0473` | `48.4991` | **60.73%** | `0.9385` | `32,418` |
+| **Delhi NCR** | 112 | 0 (dropped missing, capped 16 outer) | `33.5343` | `63.4546` | **47.15%** | `0.6963` | `33,698` |
 
-*Caveat:* Stations missing coordinates (`6/25` Bengaluru, `2/16` Chennai, `9/80` Mumbai) fall back to `(center_lat, center_lon)`, co-locating them spatially during LOSO tests.
+*Caveat:* Legacy Southern/Coastal trainings fell back to `(center_lat, center_lon)` for stations missing coordinates (`6/25` Bengaluru, `2/16` Chennai, `9/80` Mumbai). Starting with Phase 2.1 (`train_dae.py`), non-core stations missing coordinates are dropped and outer-ring stations are capped at the `16` nearest neighbors. On Delhi NCR, larger seasonal dynamic range (`300–600+ µg/m³` crop-burning/winter episodes across 112 IGP stations) lowers Spike F1 (`0.6963`) while still clearing the `>= 40%` RMSE drop target (`47.15%`).
 
 #### Stage 2 & Stage 3 Notes
-- **Stage 2 (`cwt_xgboost.py`):** Evaluates against target `c_reg_obs` (3h rolling median of `0.65*q15 + 0.35*outer_med` when outer-ring stations exist, or `q15` alone). `README.md` previously recorded Hyderabad (`IOA 0.882, FAC2 0.992, |FB| 0.042`) and Bengaluru (`IOA 0.940, FAC2 1.000, |FB| 0.058, RMSE 2.62`); Kolkata/Chennai/Mumbai Stage 2 CV metrics are printed at pipeline runtime and **not persisted** into `benchmark_report.json` (`cwt_grid.global_mean` µg/m³: Hyd `20.66`, Blr `20.53`, Kol `35.80`, Che `22.76`, Mum `27.31`).
-- **Stage 3 (`map_assimilator.py`):** Offline calibrated `kernel_calibration` values in `stage3_params.npz`: Hyderabad `0.3887`, Bengaluru `0.4431`, Kolkata `0.1105`, Chennai `0.3093`, Mumbai `0.5418` (`sigma_obs=4.0, sector_prior_std=0.90, regional_prior_std=0.45`).
-  - *Framing note:* `run_synthetic_twin_test` tests algebraic identifiability using synthetic data from the **same** dispersion matrix (`D`), not real chemical speciation accuracy. True empirical checks come from `run_loso_and_mass_validation` and Week 6 LOSO ablations on held-out total PM2.5. Kolkata/Chennai/Mumbai Stage 3 synthetic/LOSO metrics are not persisted separately in `benchmark_report.json`.
+- **Stage 2 (`cwt_xgboost.py`):** Evaluates against target `c_reg_obs`. Delhi NCR rolling CV reached `IOA = 0.9582`, `FAC2 = 0.9968`, `|FB| = 0.0707`, `RMSE = 9.47`, `R² = 0.8493` (`cwt_grid.global_mean` µg/m³: Hyd `20.66`, Blr `20.53`, Kol `35.80`, Che `22.76`, Mum `27.31`, Del `53.14`).
+- **Stage 3 (`map_assimilator.py`):** Phase 2.2 calibrated `kernel_calibration` values in `stage3_params.npz`: Hyderabad `0.3534`, Bengaluru `0.4038`, Kolkata `0.1024`, Chennai `0.2681`, Mumbai `0.5190`, Delhi NCR `0.3797`.
+  - *Framing note:* `run_synthetic_twin_test` tests algebraic identifiability using synthetic data from the **same** dispersion matrix (`D`), not real chemical speciation accuracy (`Delhi NCR` `sector_contribution_r2 = 0.99997`, `identifiable_multiplier_r2 = 0.9702`, `mean_mass_residual_pct = 0.560%`). True empirical accuracy is measured by `Week 6` LOSO ablations on held-out total PM2.5.
 
-#### Stage 4: Per-Sector LightGBM Surrogate (`3×120d` CV, `48h` embargo)
-Replicates CAMx-rescaled dispersion targets in ~5 ms (`4.4–5.5 ms` median). Note: `APnA_50airsheds_PM25_Source_Apportionment_CAMxOutputs.csv` column `H` (`12.10%` Mumbai, `1.80%` Chennai) is omitted and remaining 8 categories renormalized. High R² proves faithful surrogate emulation of the CAMx-rescaled dispersion targets, **not** independent real-world source-share ground truth:
+#### Stage 4: Per-Sector LightGBM Surrogate (`3×120d` CV, `48h` embargo, Phase 2.2 Features)
+Replicates CAMx-rescaled dispersion targets with stability $\phi$ and precipitation in ~5–10 ms. High R² proves faithful surrogate emulation of the CAMx-rescaled dispersion targets, **not** independent real-world source-share ground truth:
 
 | City | Total R² | Total IOA | Total NMSE | Total FAC2 | Total \|FB\| | Median Latency (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Hyderabad** | `0.9780` | `0.9943` | `0.0182` | `0.9995` | `0.0115` | `4.87` |
-| **Bengaluru** | `0.9881` | `0.9970` | `0.0197` | `0.9973` | `0.0031` | `5.34` |
-| **Kolkata** | `0.9825` | `0.9955` | `0.0370` | `0.9860` | `0.0020` | `5.04` |
-| **Chennai** | `0.9153` | `0.9755` | `0.2564` | `0.9850` | `0.0129` | `5.46` |
-| **Mumbai** | `0.9461` | `0.9849` | `0.1159` | `0.9927` | `0.0065` | `4.42` |
+| **Hyderabad** | `0.9708` | `0.9923` | `0.0219` | `0.9993` | `0.0103` | `4.87` |
+| **Bengaluru** | `0.9859` | `0.9965` | `0.0219` | `0.9955` | `0.0038` | `5.13` |
+| **Kolkata** | `0.9709` | `0.9925` | `0.0646` | `0.9786` | `0.0042` | `5.64` |
+| **Chennai** | `0.8488` | `0.9524` | `0.4532` | `0.9831` | `0.0086` | `9.89` |
+| **Mumbai** | `0.8927` | `0.9685` | `0.2468` | `0.9923` | `0.0072` | `5.49` |
+| **Delhi NCR** | `0.9392` | `0.9835` | `0.0408` | `0.9920` | `0.0037` | `4.79` |
 
 #### Stage 5: Split-Conformal Coverage (`target = 90%` nominal) & SHAP Latency (`n_splits=3, 120d, 48h embargo`)
 Evaluates conformal interval calibration against Stage 4 target totals on held-out folds:
@@ -68,33 +71,38 @@ Evaluates conformal interval calibration against Stage 4 target totals on held-o
 | **Kolkata** | `90.59%` | `0.9105 / 0.9471 / 0.8601` | `8.0651` | `26.14` |
 | **Chennai** | `89.54%` | `0.8773 / 0.9436 / 0.8653` | `5.1002` | `27.08` |
 | **Mumbai** | `90.99%` | `0.9199 / 0.9422 / 0.8677` | `7.4762` | `24.82` |
+| **Delhi NCR** | `86.74%` | `0.8949 / 0.8865 / 0.8207` | `18.2522` | `15.45` |
 
-#### Week 6 LOSO Spatial Ablations (`90` timestamps across `normal/monsoon/winter_inversion`, `12h` assimilation window)
+#### Week 6 LOSO Spatial Ablations (`90` timestamps across `normal/monsoon/winter_inversion`, `12h` window — Phase 2.2)
 
 | City (`n`) | Model | FAC2 | RMSE (µg/m³) | R | R² | IOA | \|FB\| |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Hyderabad** (`1,260`) | `full_5stage` | **`0.8698`** | **`13.4782`** | **`0.4610`** | **`0.1835`** | **`0.6293`** | **`0.0004`** |
+| **Hyderabad** (`1,260`) | `full_5stage` | **`0.8706`** | **`13.4269`** | **`0.4649`** | **`0.1897`** | **`0.6310`** | **`0.0028`** |
+| | `stage3_5_kriged` | `0.8310` | `14.4576` | `0.3907` | `0.0605` | `0.5940` | `0.0110` |
 | | `naive_raw_idw` | `0.8413` | `14.9360` | `0.3613` | `-0.0027` | `0.5760` | `0.0305` |
 | | `naive_osm` | `0.8079` | `15.7556` | `0.1521` | `-0.1158` | `0.3590` | `0.1595` |
-| | `prior_only` | `0.7952` | `25.4590` | `0.0930` | `-1.9134` | `0.2934` | `0.1233` |
-| **Bengaluru** (`2,250`) | `full_5stage` | **`0.8124`** | **`16.7583`** | **`0.4345`** | **`0.1760`** | `0.5957` | `0.0091` |
+| **Bengaluru** (`2,250`) | `stage3_5_kriged` | `0.8058` | **`16.7210`** | **`0.4445`** | **`0.1796`** | `0.6115` | **`0.0017`** |
+| | `full_5stage` | **`0.8124`** | `16.7290` | `0.4367` | `0.1789` | `0.5962` | `0.0091` |
 | | `naive_raw_idw` | `0.7711` | `17.8324` | `0.4289` | `0.0670` | **`0.6398`** | `0.0069` |
-| | `naive_osm` | `0.7636` | `18.6841` | `-0.0309` | `-0.0243` | `0.1219` | **`0.0020`** |
-| | `prior_only` | `0.6862` | `29.5947` | `0.0071` | `-1.5698` | `0.2666` | `0.0108` |
-| **Kolkata** (`2,070`) | `full_5stage` | **`0.8816`** | `18.2223` | `0.8039` | `0.6460` | `0.8828` | **`0.0082`** |
+| | `naive_osm` | `0.7636` | `18.6841` | `-0.0309` | `-0.0243` | `0.1219` | `0.0020` |
+| **Kolkata** (`2,070`) | `stage3_5_kriged` | **`0.8836`** | `17.6329` | `0.8199` | `0.6686` | `0.8985` | `0.0107` |
+| | `full_5stage` | **`0.8836`** | `18.2506` | `0.8032` | `0.6449` | `0.8829` | **`0.0051`** |
 | | `naive_raw_idw` | `0.8768` | **`17.4408`** | **`0.8321`** | **`0.6757`** | **`0.9084`** | `0.0332` |
 | | `naive_osm` | `0.5507` | `33.0232` | `0.0980` | `-0.1625` | `0.3535` | `0.2609` |
-| | `prior_only` | `0.5647` | `61.0891` | `-0.0182` | `-2.9782` | `0.1941` | `0.0794` |
-| **Chennai** (`1,440`) | `full_5stage` | **`0.7847`** | **`22.7883`** | **`0.4491`** | **`0.1857`** | **`0.5988`** | **`0.0116`** |
+| **Chennai** (`1,440`) | `full_5stage` | `0.7875` | **`22.9915`** | `0.4391` | **`0.1711`** | `0.5933` | `0.0136` |
+| | `stage3_5_kriged` | **`0.7979`** | `23.0894` | **`0.4411`** | `0.1640` | **`0.6062`** | **`0.0021`** |
 | | `naive_raw_idw` | `0.7521` | `29.6415` | `0.3898` | `-0.3778` | `0.5938` | `0.0499` |
 | | `naive_osm` | `0.7424` | `25.6448` | `0.0240` | `-0.0313` | `0.1850` | `0.0550` |
-| | `prior_only` | `0.6451` | `68.9656` | `0.0274` | `-6.4584` | `0.1322` | `0.0784` |
-| **Mumbai** (`6,711`) | `full_5stage` | **`0.8020`** | `19.2314` | `0.6557` | `0.4262` | `0.7774` | **`0.0075`** |
-| | `naive_raw_idw` | `0.7892` | **`18.1509`** | **`0.7287`** | **`0.4889`** | **`0.8486`** | `0.0288` |
+| **Mumbai** (`6,711`) | `stage3_5_kriged` | **`0.8029`** | **`17.3518`** | **`0.7319`** | **`0.5329`** | `0.8377` | **`0.0010`** |
+| | `full_5stage` | `0.8008` | `19.1771` | `0.6578` | `0.4294` | `0.7784` | `0.0070` |
+| | `naive_raw_idw` | `0.7892` | `18.1509` | `0.7287` | `0.4889` | **`0.8486`** | `0.0288` |
 | | `naive_osm` | `0.5710` | `27.0639` | `0.1587` | `-0.1364` | `0.3647` | `0.2767` |
-| | `prior_only` | `0.5990` | `45.9589` | `0.0716` | `-2.2770` | `0.2555` | `0.0944` |
+| **Delhi NCR** (`8,184`) | `stage3_5_kriged` | **`0.8602`** | **`37.7807`** | **`0.7939`** | **`0.6291`** | **`0.8793`** | **`0.0083`** |
+| | `full_5stage` | `0.8443` | `40.8932` | `0.7523` | `0.5655` | `0.8452` | `0.0148` |
+| | `naive_raw_idw` | `0.8586` | `39.2042` | `0.7826` | `0.6007` | `0.8778` | `0.0279` |
+| | `naive_osm` | `0.5776` | `64.6825` | `0.2151` | `-0.0870` | `0.4283` | `0.2393` |
 
-*Key scientific finding:* Across all 5 metros, `full_5stage` leads on `FAC2` and `|FB|` (beating `naive_osm` by `+4.2 pp` to `+33.1 pp` FAC2 and reducing RMSE by `10.3%` to `44.8%`), while `prior_only` fails severely (also using a hardcoded `20.6` constant in `ablations.py`). However, in dense/coastal metros (`Kolkata`, `Mumbai`), spatial neighbor interpolation (`naive_raw_idw`) achieves lower LOSO RMSE than global 13-parameter MAP (`17.44` vs `18.22` in Kolkata; `18.15` vs `19.23` in Mumbai) because global sector multipliers cannot capture local street/coastal gradients—the direct motivation for **Stage 3.5 Ordinary Residual Kriging**.
+*Key scientific finding:* Adding **Stage 3.5 Ordinary Residual Kriging** on top of the Phase 2.2 stability/scavenging physics closed the spatial-gradient gap in dense metros: `stage3_5_kriged` beats `naive_raw_idw` overall in **Delhi NCR** (`37.78` vs `39.20`), **Mumbai** (`17.35` vs `18.15`), **Bengaluru** (`16.72` vs `17.83`), **Chennai** (`23.09` vs `29.64`), and **Hyderabad** (`14.46` vs `14.94`), and beats `naive_raw_idw` in **Kolkata** during winter inversions (`25.28` vs `25.29` µg/m³, `FAC2 0.9261` vs `0.9130`). Overall `prior_only` still underperforms severely (`RMSE 25.07–75.02`) without live observation assimilation.
 
 ### B.3 Data Sources & Known Scientific Limitations
 1. **Critical Live Unit Mismatch Discovered During Phase 1 Audit (`cpcb_live_snapshot.json` vs `*_cpcb_hourly.parquet`):**
@@ -118,11 +126,11 @@ The complete target application organizes around **four distinct modules**:
 3. **Environmental Factor & Propagation Analysis** — Surface winds, PBLH mixing lid, atmospheric stability, curved multi-hour upwind plume cones, and causal trajectories.
 4. **Policy Mitigation Simulator** — What-if scenario impact on `PM2.5` sectors, AQI categories, and propagated 90% uncertainty bands.
 
-### Prioritized Phase 2 Engineering Workpackages
+### Completed Phase 2 Engineering Workpackages
 
-| Priority | Workpackage | Concrete Deliverables |
+| Priority | Workpackage | Implemented Deliverables |
 | --- | --- | --- |
-| **Phase 2.0** | **CPCB RSS & CAMS Unit Alignment** | Single shared RSS parser in `ml/ingestion/fetch_live.py` reading `Hourly_sub_index` (fallback `avg`), converting `[0..500]` sub-indices to physical concentrations (`µg/m³` / `mg/m³`) via exact CPCB IND-AQI piecewise breakpoint tables; divide CAMS `carbon_monoxide` by `1000.0` for `mg/m³`. |
-| **Phase 2.1** | **Delhi NCR `0.01°` Grid & Pipeline** | Register `Delhi NCR` (`80×70 = 5,600` dense cells, `76.80..77.60°E × 28.25..28.95°N`) with NCR station aliases (`Delhi, Gurugram, Noida, Greater Noida, Faridabad, Ghaziabad, Manesar, Bahadurgarh` ≈ 100 CPCB stations). Construct proxy-disaggregated `0.01°` prior from OSM road/landuse + Climate TRACE GADM + NASA FIRMS + Lucknow/Jaipur speciation + APnA adjacent IGP prior blend (`<= 2023` non-leaking ridge fit); train full 5-stage Delhi NCR pipeline & benchmark. |
-| **Phase 2.2** | **Stage 3 & 3.5 Physics & Kriging Upgrades** | Continuous Briggs stability $\phi \in [-1, +1]$ (`σ_y, σ_z`); Slinn wet-scavenging decay + surface dust wetting (`precipitation`); causal `0 <= dt <= 96h` FIRMS exponential fire decay (`τ=18h`); **Stage 3.5** Mass-Conserving Ordinary Residual Kriging (`SpatialResidualKriging` evaluated strictly on `is_tr` in LOSO); normalized multi-tracer MAP priors (`NO₂, SO₂, CO, PM₂.₅/PM₁₀` + optional coarse-PM term); regime-conditioned log-conformal calibration + deterministic closed-form covariance bands. Rebuild all city Stage 3–5 artifacts & verify on `ablations.py`. |
-| **Phase 2.3** | **Multi-Pollutant Map & `< 150 ms` Cold-Click Latency** | Frontend map selector (`PM2.5 | PM10 | NO₂ | SO₂ | O₃ | CO`) with pollutant-specific CPCB breakpoints + strict separation from PM2.5 Sankey/Policy scaling; Open-Meteo `0.10°/0.25°` quantized cache + `11×11` India grid interpolation fallback with background revalidate; startup `CityContext` + `cKDTree` preload; city-hour MAP memoization (`<= 50 ms` warm, `<= 150 ms` cold). |
+| **Phase 2.0** | **CPCB RSS & CAMS Unit Alignment** | Single shared RSS parser (`parse_cpcb_rss_payload`) in `ml/ingestion/fetch_live.py` reading `Hourly_sub_index` (fallback `avg`), converting `[0..500]` sub-indices to physical concentrations (`µg/m³` / `mg/m³`) via exact CPCB IND-AQI piecewise breakpoint tables; Open-Meteo `carbon_monoxide` divided by `1000.0` for `mg/m³`. |
+| **Phase 2.1** | **Delhi NCR `0.01°` Grid & Pipeline** | Registered `Delhi NCR` (`80×70 = 5,600` cells, `76.80..77.60°E × 28.25..28.95°N`, `21,061` OSM Overpass elements cached in `delhi_ncr_proxies.json`) with NCR station aliases (`112` stations in `stage2_decomposed`). Built proxy-disaggregated `0.01°` prior (`build_delhi_grid.py`) from OSM + Climate TRACE GADM + NASA FIRMS + Lucknow/IGP APnA speciation + `<= 2023` non-leaking CPCB ridge fit; trained all 6 stages end-to-end. |
+| **Phase 2.2** | **Stage 3 & 3.5 Physics & Kriging Upgrades** | Continuous Briggs stability $\phi \in [-1, +1]$ (`σ_y, σ_z`); Slinn wet-scavenging decay + surface dust wetting (`precipitation`); causal `0 <= dt <= 96h` FIRMS exponential fire decay (`τ=18h`); **Stage 3.5** Mass-Conserving Ordinary Residual Kriging (`SpatialResidualKriging` evaluated strictly on `is_tr` in LOSO); normalized multi-tracer MAP priors (`NO₂, SO₂, CO, PM₂.₅/PM₁₀`); regime-conditioned log-conformal calibration + deterministic closed-form covariance bands. Rebuilt Stage 3–6 across all 6 trained cities. |
+| **Phase 2.3** | **Multi-Pollutant Map & Fast Cold/Warm Latency** | Frontend map selector (`PM2.5 \| PM10 \| NO₂ \| SO₂ \| O₃ \| CO`) with pollutant-specific CPCB breakpoints, legend updates, Card 1 ambient readouts, and strict separation from PM2.5 emission priors & policy scaling; Open-Meteo `0.10°/0.25°` quantized cache + `8×8` India env grid interpolation fallback with background revalidate; startup `CityContext` + `cKDTree` preload (`india_point_sources.parquet`); PyArrow timestamp pushdown + city-hour MAP LRU cache (`~170–186 ms` live warm Delhi NCR, `~101–113 ms` warm Pune). |

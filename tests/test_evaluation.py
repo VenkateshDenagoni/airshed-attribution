@@ -21,8 +21,11 @@ from ml.config import get_airshed_config
 def test_airshed_config_multi_city() -> None:
     hyd = get_airshed_config("Hyderabad")
     blr = get_airshed_config("Bengaluru")
+    del_ncr = get_airshed_config("Delhi NCR")
     assert hyd.ue_slug == "hyderabad"
     assert blr.ue_slug == "bengaluru"
+    assert del_ncr.ue_slug == "delhi"
+    assert del_ncr.matches_city_station("Noida")
     assert blr.upwind_bbox.min_lon < blr.city_bbox.min_lon
     with pytest.raises(ValueError):
         get_airshed_config("UnknownCity")

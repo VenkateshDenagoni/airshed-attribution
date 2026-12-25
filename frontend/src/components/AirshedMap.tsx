@@ -6,6 +6,7 @@ import type {
   HealthResponse,
   IndiaOverviewResponse,
   IndiaStation,
+  PollutantKey,
 } from "../api/client";
 
 interface AirshedMapProps {
@@ -15,10 +16,12 @@ interface AirshedMapProps {
   selectedLat: number;
   selectedLon: number;
   hoursAgo: number;
+  pollutant: PollutantKey;
   scenarioDeltaPct?: number;
   flyTarget: { lat: number; lon: number; zoom: number; nonce: number } | null;
   onSelectCoordinate: (lat: number, lon: number, autoZoom?: boolean) => void;
   onChangeHoursAgo: (hoursAgo: number) => void;
+  onChangePollutant: (p: PollutantKey) => void;
 }
 
 interface PlumeProperties {
@@ -33,20 +36,149 @@ interface PlumeProperties {
   centerline?: [number, number][];
 }
 
-function computeCpcbAqi(pm25: number): number {
-  const bps: Array<[number, number, number, number]> = [
-    [0, 30, 0, 50],
-    [30, 60, 51, 100],
-    [60, 90, 101, 200],
-    [90, 120, 201, 300],
-    [120, 250, 301, 400],
-    [250, 500, 401, 500],
-  ];
-  const c = Math.max(0, pm25);
-  for (const [cLo, cHi, iLo, iHi] of bps) {
+const POLLUTANT_META: Record<
+  PollutantKey,
+  {
+    label: string;
+    unit: string;
+    maxLbl: string;
+    stops: [number, number, number, number, number, number];
+    aqiBps: Array<[number, number, number, number]>;
+    priorKey?: "pm2_5_tpy" | "pm10_tpy" | "no2_tpy" | "so2_tpy" | "co_tpy";
+  }
+> = {
+  pm2_5: {
+    label: "PM2.5",
+    unit: "µg/m³",
+    maxLbl: "250+ µg/m³",
+    stops: [5, 30, 60, 120, 195, 300],
+    aqiBps: [
+      [0, 30, 0, 50],
+      [30, 60, 51, 100],
+      [60, 90, 101, 200],
+      [90, 120, 201, 300],
+      [120, 250, 301, 400],
+      [250, 500, 401, 500],
+    ],
+    priorKey: "pm2_5_tpy",
+  },
+  pm10: {
+    label: "PM10",
+    unit: "µg/m³",
+    maxLbl: "430+ µg/m³",
+    stops: [10, 50, 100, 250, 350, 430],
+    aqiBps: [
+      [0, 50, 0, 50],
+      [50, 100, 51, 100],
+      [100, 250, 101, 200],
+      [250, 350, 201, 300],
+      [350, 430, 301, 400],
+      [430, 600, 401, 500],
+    ],
+    priorKey: "pm10_tpy",
+  },
+  no2: {
+    label: "NO₂",
+    unit: "µg/m³",
+    maxLbl: "280+ µg/m³",
+    stops: [4, 40, 80, 180, 280, 400],
+    aqiBps: [
+      [0, 40, 0, 50],
+      [40, 80, 51, 100],
+      [80, 180, 101, 200],
+      [180, 280, 201, 300],
+      [280, 400, 301, 400],
+      [400, 800, 401, 500],
+    ],
+    priorKey: "no2_tpy",
+  },
+  so2: {
+    label: "SO₂",
+    unit: "µg/m³",
+    maxLbl: "380+ µg/m³",
+    stops: [2, 40, 80, 200, 380, 800],
+    aqiBps: [
+      [0, 40, 0, 50],
+      [40, 80, 51, 100],
+      [80, 380, 101, 200],
+      [380, 800, 201, 300],
+      [800, 1600, 301, 400],
+      [1600, 2100, 401, 500],
+    ],
+    priorKey: "so2_tpy",
+  },
+  o3: {
+    label: "O₃",
+    unit: "µg/m³",
+    maxLbl: "208+ µg/m³",
+    stops: [10, 50, 100, 168, 208, 400],
+    aqiBps: [
+      [0, 50, 0, 50],
+      [50, 100, 51, 100],
+      [100, 168, 101, 200],
+      [168, 208, 201, 300],
+      [208, 748, 301, 400],
+      [748, 1000, 401, 500],
+    ],
+  },
+  co: {
+    label: "CO",
+    unit: "mg/m³",
+    maxLbl: "10+ mg/m³",
+    stops: [0.2, 1.0, 2.0, 5.0, 10.0, 17.0],
+    aqiBps: [
+      [0, 1, 0, 50],
+      [1, 2, 51, 100],
+      [2, 10, 101, 200],
+      [10, 17, 201, 300],
+      [17, 34, 301, 400],
+      [34, 46, 401, 500],
+    ],
+    priorKey: "co_tpy",
+  },
+};
+
+function computePollutantSubIndex(pollutant: PollutantKey, val: number): number {
+  const c = Math.max(0, val);
+  for (const [cLo, cHi, iLo, iHi] of POLLUTANT_META[pollutant].aqiBps) {
     if (c <= cHi) return Math.round(((iHi - iLo) / Math.max(cHi - cLo, 1e-6)) * (c - cLo) + iLo);
   }
   return 500;
+}
+
+function stationPollutantVal(st: IndiaStation, pollutant: PollutantKey): number | null {
+  if (pollutant === "pm2_5") return st.pm2_5_repaired ?? st.pm2_5 ?? null;
+  if (pollutant === "o3") return st.ozone ?? null;
+  return st[pollutant] ?? null;
+}
+
+function sampleIndiaPollutantRgba(pollutant: PollutantKey, val: number): [number, number, number, number] {
+  const s = POLLUTANT_META[pollutant].stops;
+  const stops: Array<[number, number, number, number, number]> = [
+    [s[0], 22, 163, 74, 68],
+    [s[1], 101, 163, 13, 88],
+    [s[2], 234, 179, 8, 108],
+    [s[3], 249, 115, 22, 128],
+    [s[4], 239, 68, 68, 148],
+    [s[5], 190, 18, 60, 165],
+  ];
+  const v = Math.max(s[0], Math.min(s[5], val));
+  let lo = stops[0];
+  let hi = stops[stops.length - 1];
+  for (let i = 0; i < stops.length - 1; i++) {
+    if (v >= stops[i][0] && v <= stops[i + 1][0]) {
+      lo = stops[i];
+      hi = stops[i + 1];
+      break;
+    }
+  }
+  const f = (v - lo[0]) / Math.max(hi[0] - lo[0], 1e-6);
+  return [
+    Math.round(lo[1] + (hi[1] - lo[1]) * f),
+    Math.round(lo[2] + (hi[2] - lo[2]) * f),
+    Math.round(lo[3] + (hi[3] - lo[3]) * f),
+    Math.round(lo[4] + (hi[4] - lo[4]) * f),
+  ];
 }
 
 function aqiColor(aqi: number | null): string {
@@ -102,34 +234,6 @@ function sampleThermalRgba(t: number): [number, number, number, number] {
   ];
 }
 
-function sampleIndiaAqiRgba(pm25: number): [number, number, number, number] {
-  const stops: Array<[number, number, number, number, number]> = [
-    [5, 22, 163, 74, 68],      // clean green-teal
-    [35, 101, 163, 13, 88],    // lime satisfactory
-    [70, 234, 179, 8, 108],    // amber moderate
-    [120, 249, 115, 22, 128],  // orange poor
-    [195, 239, 68, 68, 148],   // red very poor
-    [300, 190, 18, 60, 165],   // severe crimson
-  ];
-  const v = Math.max(5, Math.min(300, pm25));
-  let lo = stops[0];
-  let hi = stops[stops.length - 1];
-  for (let i = 0; i < stops.length - 1; i++) {
-    if (v >= stops[i][0] && v <= stops[i + 1][0]) {
-      lo = stops[i];
-      hi = stops[i + 1];
-      break;
-    }
-  }
-  const f = (v - lo[0]) / Math.max(hi[0] - lo[0], 1e-6);
-  return [
-    Math.round(lo[1] + (hi[1] - lo[1]) * f),
-    Math.round(lo[2] + (hi[2] - lo[2]) * f),
-    Math.round(lo[3] + (hi[3] - lo[3]) * f),
-    Math.round(lo[4] + (hi[4] - lo[4]) * f),
-  ];
-}
-
 const DEG_TO_RAD = Math.PI / 180;
 const RAD_TO_DEG = 180 / Math.PI;
 
@@ -175,16 +279,22 @@ function clipCanvasToIndia(
   ctx.clip();
 }
 
-/** Build continuous India PM2.5 heatmap fused from live CPCB + CAMS points in EPSG:3857. */
+/** Build continuous India pollutant heatmap fused from live CPCB + CAMS points in EPSG:3857. */
 function buildNationalHeatmapOverlay(
   stations: IndiaStation[],
-  camsPoints: Array<{ lat: number; lon: number; pm2_5: number; dust: number }>,
+  camsPoints: NonNullable<IndiaOverviewResponse["cams_points"]>,
+  pollutant: PollutantKey,
   scaleFactor = 1.0
 ): { url: string; bounds: L.LatLngBoundsExpression } | null {
-  const validSt = stations.filter(
-    (s) => (s.pm2_5_repaired ?? s.pm2_5) != null && s.latitude >= 6 && s.latitude <= 38
-  );
-  if (validSt.length === 0 && camsPoints.length === 0) return null;
+  const effScale = pollutant === "pm2_5" ? scaleFactor : 1.0;
+  const stPairs: Array<[number, number, number]> = [];
+  for (const s of stations) {
+    const v = stationPollutantVal(s, pollutant);
+    if (v != null && s.latitude >= 6 && s.latitude <= 38) {
+      stPairs.push([s.latitude, s.longitude, Number(v)]);
+    }
+  }
+  if (stPairs.length === 0 && camsPoints.length === 0) return null;
 
   const minLat = 6.5;
   const maxLat = 37.5;
@@ -195,7 +305,6 @@ function buildNationalHeatmapOverlay(
   const yMin = mercY(minLat);
   const yMax = mercY(maxLat);
 
-  // First render unclipped pixel grid into temp canvas
   const rawCanvas = document.createElement("canvas");
   rawCanvas.width = W;
   rawCanvas.height = H;
@@ -204,9 +313,16 @@ function buildNationalHeatmapOverlay(
   const img = rawCtx.createImageData(W, H);
   const px = img.data;
 
-  const stLats = validSt.map((s) => s.latitude);
-  const stLons = validSt.map((s) => s.longitude);
-  const stVals = validSt.map((s) => Number(s.pm2_5_repaired ?? s.pm2_5 ?? 25));
+  const camsVal = (c: (typeof camsPoints)[number]): number | null => {
+    if (pollutant === "pm2_5") return c.pm2_5 + 0.18 * c.dust;
+    if (pollutant === "pm10") return c.pm10 ?? c.pm2_5 * 1.9 + c.dust;
+    if (pollutant === "no2") return c.no2 ?? null;
+    if (pollutant === "so2") return c.so2 ?? null;
+    if (pollutant === "o3") return c.o3 ?? null;
+    if (pollutant === "co") return c.co ?? null;
+    return null;
+  };
+  const fallbackVal = POLLUTANT_META[pollutant].stops[1] * 0.8;
 
   for (let py = 0; py < H; py++) {
     const lat = invMercY(yMax - ((py + 0.5) / H) * (yMax - yMin));
@@ -216,14 +332,14 @@ function buildNationalHeatmapOverlay(
       let wStSum = 0;
       let vStSum = 0;
       let maxStW = 0;
-      for (let i = 0; i < stVals.length; i++) {
-        const dLat = lat - stLats[i];
-        const dLon = (lon - stLons[i]) * 0.9;
+      for (let i = 0; i < stPairs.length; i++) {
+        const dLat = lat - stPairs[i][0];
+        const dLon = (lon - stPairs[i][1]) * 0.9;
         const d2 = dLat * dLat + dLon * dLon;
         if (d2 > 14.0) continue;
         const w = 1.0 / (d2 + 0.18);
         wStSum += w;
-        vStSum += w * stVals[i];
+        vStSum += w * stPairs[i][2];
         if (w > maxStW) maxStW = w;
       }
 
@@ -231,21 +347,23 @@ function buildNationalHeatmapOverlay(
       let vAqSum = 0;
       for (let i = 0; i < camsPoints.length; i++) {
         const c = camsPoints[i];
+        const cv = camsVal(c);
+        if (cv == null) continue;
         const dLat = lat - c.lat;
         const dLon = (lon - c.lon) * 0.9;
         const d2 = dLat * dLat + dLon * dLon;
         const w = 1.0 / (d2 + 2.8);
         wAqSum += w;
-        vAqSum += w * (c.pm2_5 + 0.18 * c.dust);
+        vAqSum += w * cv;
       }
 
-      const stEst = wStSum > 0 ? vStSum / wStSum : 35.0;
+      const stEst = wStSum > 0 ? vStSum / wStSum : fallbackVal;
       const aqEst = wAqSum > 0 ? vAqSum / wAqSum : stEst;
-      // Smooth spatial blend: CPCB dominates near cities, CAMS fills rural & mountain interiors cleanly
-      const stTrust = Math.min(0.82, maxStW / (maxStW + 1.4));
-      const fused = (stTrust * stEst + (1 - stTrust) * aqEst) * scaleFactor;
+      const hasAnyCams = wAqSum > 0;
+      const stTrust = hasAnyCams ? Math.min(0.82, maxStW / (maxStW + 1.4)) : 1.0;
+      const fused = (stTrust * stEst + (1 - stTrust) * aqEst) * effScale;
 
-      const [r, g, b, a] = sampleIndiaAqiRgba(fused);
+      const [r, g, b, a] = sampleIndiaPollutantRgba(pollutant, fused);
       const idx = (py * W + pxX) * 4;
       px[idx] = r;
       px[idx + 1] = g;
@@ -274,11 +392,13 @@ function buildNationalHeatmapOverlay(
   };
 }
 
-/** High-resolution 0.01 deg Gaussian-smoothed RGBA overlay with soft cosine border fade. */
+/** High-resolution 0.01 deg Gaussian-smoothed RGBA overlay for primary inventory species. */
 function buildSmoothedCityHeatmap(
-  cells: Array<{ midlong: number; midlat: number; pm2_5_tpy: number }>
+  cells: HealthResponse["grid_heatmap"],
+  pollutant: PollutantKey
 ): { url: string; bounds: L.LatLngBoundsExpression; maxTpy: number } | null {
-  if (cells.length === 0) return null;
+  const priorKey = POLLUTANT_META[pollutant].priorKey;
+  if (cells.length === 0 || !priorKey) return null;
   const latSet = Array.from(new Set(cells.map((c) => Number(c.midlat.toFixed(4))))).sort(
     (a, b) => a - b
   );
@@ -299,7 +419,7 @@ function buildSmoothedCityHeatmap(
     const iy = latIdx.get(Number(c.midlat.toFixed(4)));
     const ix = lonIdx.get(Number(c.midlong.toFixed(4)));
     if (iy == null || ix == null) continue;
-    const tpy = Math.max(0, c.pm2_5_tpy);
+    const tpy = Math.max(0, Number(c[priorKey] ?? c.pm2_5_tpy ?? 0));
     if (tpy > maxTpy) maxTpy = tpy;
     const lv = Math.log1p(tpy);
     rawGrid[iy * nx + ix] = lv;
@@ -445,10 +565,12 @@ export function AirshedMap({
   selectedLat,
   selectedLon,
   hoursAgo,
+  pollutant,
   scenarioDeltaPct = 0,
   flyTarget,
   onSelectCoordinate,
   onChangeHoursAgo,
+  onChangePollutant,
 }: AirshedMapProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const windCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -504,14 +626,21 @@ export function AirshedMap({
     return buildNationalHeatmapOverlay(
       indiaOverview.stations,
       indiaOverview.cams_points ?? [],
+      pollutant,
       scenarioScale
     );
-  }, [indiaOverview, scenarioScale]);
+  }, [indiaOverview, pollutant, scenarioScale]);
 
   const cityHeatmap = useMemo(
-    () => (health ? buildSmoothedCityHeatmap(health.grid_heatmap) : null),
-    [health]
+    () => (health ? buildSmoothedCityHeatmap(health.grid_heatmap, pollutant) : null),
+    [health, pollutant]
   );
+
+  // Switch cleanly to ambient concentration field when exploring non-PM2.5 gaseous pollutants
+  useEffect(() => {
+    if (pollutant === "pm2_5") setCityHeatMode("prior");
+    else setCityHeatMode("ambient");
+  }, [pollutant]);
 
   const outerPlumeRing = useMemo(() => {
     const geom = attribution?.upwind_plume_geojson?.geometry as
@@ -854,12 +983,20 @@ export function AirshedMap({
 
     if (layers.stations) {
       const ordered = [...indiaOverview.stations].sort((a, b) => (a.aqi ?? -1) - (b.aqi ?? -1));
+      const pMeta = POLLUTANT_META[pollutant];
       for (const st of ordered) {
         const isRepaired = st.status === "repaired";
         const basePm = st.pm2_5_repaired ?? st.pm2_5;
         const scaledPm = basePm != null ? basePm * scenarioScale : null;
-        const effAqi = scaledPm != null && scenarioScale !== 1.0 ? computeCpcbAqi(scaledPm) : st.aqi;
-        const col = aqiColor(effAqi);
+        const rawPol = stationPollutantVal(st, pollutant);
+        const effPol = rawPol != null ? (pollutant === "pm2_5" ? rawPol * scenarioScale : rawPol) : null;
+        const effSub =
+          effPol != null
+            ? pollutant === "pm2_5" && scenarioScale === 1.0 && st.aqi != null
+              ? st.aqi
+              : computePollutantSubIndex(pollutant, effPol)
+            : null;
+        const col = aqiColor(effSub);
         const coParts: string[] = [];
         if (st.pm10 != null) coParts.push(`PM10 ${st.pm10.toFixed(0)}`);
         if (st.no2 != null) coParts.push(`NO₂ ${st.no2.toFixed(1)}`);
@@ -869,6 +1006,11 @@ export function AirshedMap({
         if (st.nh3 != null) coParts.push(`NH₃ ${st.nh3.toFixed(1)}`);
         const coLine =
           coParts.length > 0 ? `<br/><span style="opacity:0.85">${coParts.join(" · ")}</span>` : "";
+        const focalLine =
+          pollutant === "pm2_5"
+            ? `PM2.5: <b>${scaledPm != null ? scaledPm.toFixed(1) : "N/A"} µg/m³</b>${effSub != null ? ` · AQI ${effSub}` : ""}`
+            : `${pMeta.label}: <b>${effPol != null ? effPol.toFixed(pollutant === "co" ? 2 : 1) : "N/A"} ${pMeta.unit}</b>` +
+              `${effSub != null ? ` (Sub-Idx ${effSub})` : ""} · PM2.5 ${scaledPm != null ? scaledPm.toFixed(1) : "N/A"} µg/m³`;
         L.circleMarker([st.latitude, st.longitude], {
           renderer,
           radius: mapZoom >= 8 ? 5.4 : 4.2,
@@ -882,8 +1024,7 @@ export function AirshedMap({
             `<strong>${st.station_name ?? st.station_id ?? "CPCB Station"}</strong>` +
               `${isRepaired ? " <span style='color:#fbbf24'>[Auto-Repaired]</span>" : ""}<br/>` +
               `${st.city}${st.state ? `, ${st.state}` : ""}<br/>` +
-              `PM2.5: <b>${scaledPm != null ? scaledPm.toFixed(1) : "N/A"} µg/m³</b>` +
-              `${effAqi != null ? ` · AQI ${effAqi}` : ""}` +
+              focalLine +
               coLine,
             popupOpts
           )
@@ -919,6 +1060,7 @@ export function AirshedMap({
     health,
     attribution?.resolution_tier,
     mapZoom,
+    pollutant,
     outerPlumeRing,
     scenarioScale,
     layers.factories,
@@ -1030,8 +1172,10 @@ export function AirshedMap({
     setLayers((prev) => ({ ...prev, [key]: !prev[key] }));
 
   const plumeProps = (attribution?.upwind_plume_geojson?.properties ?? {}) as PlumeProperties;
+  const pMeta = POLLUTANT_META[pollutant];
   const isTrainedZoom = attribution?.resolution_tier === "airshed_0.01deg" && mapZoom >= 9;
-  const isCityPriorGlow = isTrainedZoom && cityHeatMode === "prior" && layers.heatmap && cityHeatmap != null;
+  const hasPriorLayer = Boolean(pMeta.priorKey && cityHeatmap);
+  const isCityPriorGlow = isTrainedZoom && cityHeatMode === "prior" && layers.heatmap && hasPriorLayer;
 
   return (
     <div className="card map-card">
@@ -1042,14 +1186,14 @@ export function AirshedMap({
               ? `${attribution.city}${attribution.resolution_tier === "airshed_0.01deg" ? " 0.01°" : ""} Airshed`
               : "All-India Air Quality"}
           </h2>
-          {isTrainedZoom && layers.heatmap && (
+          {isTrainedZoom && layers.heatmap && hasPriorLayer && (
             <button
               type="button"
               className="tier-pill-sm tier-pill-toggle"
               onClick={() => setCityHeatMode((m) => (m === "prior" ? "ambient" : "prior"))}
-              title="Click to switch between 0.01° emission prior (t/yr) and live ambient PM2.5 heatmap"
+              title="Click to switch between 0.01° emission prior (t/yr) and live ambient heatmap"
             >
-              {cityHeatMode === "prior" ? "0.01° Prior" : "Live Ambient"}
+              {cityHeatMode === "prior" ? "0.01° Prior" : `Live ${pMeta.label}`}
             </button>
           )}
         </div>
@@ -1097,6 +1241,20 @@ export function AirshedMap({
             Fires
           </button>
         </div>
+      </div>
+
+      <div className="pollutant-strip">
+        <span className="pollutant-lbl">Map Layer:</span>
+        {(["pm2_5", "pm10", "no2", "so2", "o3", "co"] as PollutantKey[]).map((pk) => (
+          <button
+            key={pk}
+            type="button"
+            className={`chip-toggle ${pollutant === pk ? "active" : ""}`}
+            onClick={() => onChangePollutant(pk)}
+          >
+            {POLLUTANT_META[pk].label}
+          </button>
+        ))}
       </div>
 
       <div className="map-stage">
@@ -1159,9 +1317,9 @@ export function AirshedMap({
 
       <div className="map-legend">
         <span className="colorbar-wrap">
-          <span>{isCityPriorGlow ? "Prior Intensity" : "PM2.5"}</span>
+          <span>{isCityPriorGlow ? `${pMeta.label} Prior` : pMeta.label}</span>
           <span className={isCityPriorGlow ? "colorbar-bar-prior" : "colorbar-bar-aqi"} />
-          <span>{isCityPriorGlow ? "High t/yr" : "250+ µg/m³"}</span>
+          <span>{isCityPriorGlow ? "High t/yr" : pMeta.maxLbl}</span>
         </span>
         <span>
           <span className="legend-dot" style={{ background: "#22c55e" }} />

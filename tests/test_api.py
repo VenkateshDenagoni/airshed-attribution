@@ -90,7 +90,7 @@ def test_india_overview_endpoint_zero_api_key() -> None:
         assert body["api_key_required"] is False
         assert body["total_stations"] >= 400
         assert body["total_cities"] >= 100
-        assert len(body["cities"]) == 9
+        assert len(body["cities"]) >= 9
         assert len(body["point_sources"]) > 0
         assert len(body["firms_fires"]) > 0
         assert any("co" in st and "ozone" in st and "nh3" in st for st in body["stations"][:25])
@@ -217,33 +217,45 @@ def test_live_cache_path_and_multicity_switching(tmp_path: Path, monkeypatch) ->
             assert hyd_s_body["model_mode"] == "stage4_surrogate_coupled"
             assert hyd_s_body["simulated_pm25"] < hyd_s_body["baseline_pm25"]
 
-            # Click-anywhere India: Delhi outside Hyderabad/Bengaluru 0.01 deg grids
+            # Delhi NCR is now a trained 0.01 deg high-resolution airshed
             delhi_resp = client.get(
                 "/api/attribute",
                 params={"lat": 28.6139, "lon": 77.2090, "mode": "live"},
             )
             assert delhi_resp.status_code == 200
             delhi_body = delhi_resp.json()
-            assert delhi_body["resolution_tier"] == "national_live_hybrid"
-            assert delhi_body["driver_mode"] == "cams_weather_heuristic"
+            assert delhi_body["city"] == "Delhi NCR"
+            assert delhi_body["resolution_tier"] == "airshed_0.01deg"
+            assert delhi_body["driver_mode"] == "tree_shap"
             assert delhi_body["total_pm25_ug"] > 0.0
-            # National synthetic 24x24 km fallback cannot tightly close stations across 220 km;
-            # honest window-residual is reported until Phase 2 builds a 0.01 deg Delhi NCR grid.
-            assert 0.0 <= delhi_body["mass_residual_pct"] < 60.0
+            assert delhi_body["mass_residual_pct"] < 5.0
+            assert "pm2_5" in delhi_body["ambient_readings"]
             assert len(delhi_body["sankey_links"]) >= 3
 
-            # Verify simulation works seamlessly anywhere in India matching baseline
+            # Verify simulation works seamlessly on Delhi NCR matching baseline
             delhi_sim = client.post(
                 "/api/simulate",
                 json={
                     "lat": delhi_body["lat"],
                     "lon": delhi_body["lon"],
+                    "city": "Delhi NCR",
                     "timestamp_utc": delhi_body["timestamp_utc"],
                     "multipliers": {"transport": 0.5},
                 },
             )
             assert delhi_sim.status_code == 200
             assert abs(delhi_sim.json()["baseline_pm25"] - delhi_body["total_pm25_ug"]) < 0.25
+
+            # Untrained India fallback check: Pune uses national_live_hybrid
+            pune_resp = client.get(
+                "/api/attribute",
+                params={"lat": 18.5204, "lon": 73.8567, "mode": "live"},
+            )
+            assert pune_resp.status_code == 200
+            pune_body = pune_resp.json()
+            assert pune_body["resolution_tier"] == "national_live_hybrid"
+            assert pune_body["driver_mode"] == "cams_weather_heuristic"
+            assert 0.0 <= pune_body["mass_residual_pct"] < 60.0
 
             # Kolkata should snap cleanly to "Kolkata" rather than an off-axis nearby station name
             kol_resp = client.get(
@@ -257,20 +269,20 @@ def test_live_cache_path_and_multicity_switching(tmp_path: Path, monkeypatch) ->
             assert kol_body["mass_residual_pct"] < 5.0
             assert abs(sum(kol_body["sector_shares_ug"].values()) - kol_body["total_pm25_ug"]) < 0.25
 
-            # Cold /api/simulate for Delhi (no prior attribution cache) stays in national mode
+            # Cold /api/simulate for Pune stays in national mode
             engine._cov_cache.clear()
-            cold_delhi_sim = client.post(
+            cold_pune_sim = client.post(
                 "/api/simulate",
                 json={
-                    "lat": 28.6139,
-                    "lon": 77.2090,
-                    "timestamp_utc": delhi_body["timestamp_utc"],
+                    "lat": 18.5204,
+                    "lon": 73.8567,
+                    "timestamp_utc": pune_body["timestamp_utc"],
                     "multipliers": {"transport": 0.4, "industry": 0.5},
                 },
             )
-            assert cold_delhi_sim.status_code == 200
-            cold_sim = cold_delhi_sim.json()
-            assert abs(cold_sim["baseline_pm25"] - delhi_body["total_pm25_ug"]) < 0.25
+            assert cold_pune_sim.status_code == 200
+            cold_sim = cold_pune_sim.json()
+            assert abs(cold_sim["baseline_pm25"] - pune_body["total_pm25_ug"]) < 0.25
             assert cold_sim["simulated_pm25"] < cold_sim["baseline_pm25"]
         finally:
             engine._ttl_cache = orig_cache

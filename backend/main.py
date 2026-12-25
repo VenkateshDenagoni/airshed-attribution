@@ -35,15 +35,18 @@ async def lifespan(app: FastAPI):
     engine = AirshedEngine()
     app.state.engine = engine
     poller_task: asyncio.Task[None] | None = None
+    preload_task: asyncio.Task[None] | None = None
     if os.getenv("AIRSHED_DISABLE_POLLER") != "1":
+        preload_task = asyncio.create_task(engine.preload_all_contexts())
         poller_task = asyncio.create_task(_live_poller_loop(engine))
     try:
         yield
     finally:
-        if poller_task is not None:
-            poller_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await poller_task
+        for task in (poller_task, preload_task):
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
 
 
 app = FastAPI(
