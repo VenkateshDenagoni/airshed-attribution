@@ -10,7 +10,10 @@ from ml.config import get_airshed_config
 from ml.ingestion.fetch_live import (
     SQLiteTTLCache,
     _parse_cpcb_timestamp_utc,
+    conc_to_cpcb_subindex,
+    cpcb_subindex_to_conc,
     filter_df_inside_india,
+    parse_cpcb_rss_payload,
 )
 from ml.ingestion.load_priors import SECTORS, load_urbanemissions_grid
 from ml.ingestion.spatial_index import CITY_BBOX, AirshedSpatialIndex, latlon_to_local_km
@@ -51,6 +54,49 @@ def test_sqlite_ttl_cache_roundtrip(tmp_path: Path) -> None:
 def test_cpcb_timestamp_ist_to_utc() -> None:
     utc_iso = _parse_cpcb_timestamp_utc("24-12-2026 15:00:00")
     assert utc_iso == "2026-12-24T09:30:00+00:00"
+
+
+def test_cpcb_rss_subindex_inversion_and_parser() -> None:
+    # Verified CPCB IND-AQI physical inversion on NSUT Jaffarpur sample
+    pm25_conc = cpcb_subindex_to_conc("PM2.5", 378.0)
+    pm10_conc = cpcb_subindex_to_conc("PM10", 251.0)
+    co_conc = cpcb_subindex_to_conc("CO", 81.0)
+    assert 215.0 < pm25_conc < 225.0
+    assert 295.0 < pm10_conc < 305.0
+    assert pm25_conc < pm10_conc
+    assert 1.55 < co_conc < 1.70
+    assert conc_to_cpcb_subindex("PM2.5", pm25_conc) == 378
+
+    sample_rss = {
+        "country": [
+            {
+                "stateId": "Delhi",
+                "citiesInState": [
+                    {
+                        "cityId": "Delhi",
+                        "stationsInCity": [
+                            {
+                                "siteId": "site_test",
+                                "stationName": "Test Station",
+                                "latitude": 28.6,
+                                "longitude": 77.2,
+                                "lastUpdate": "24-12-2026 15:00:00",
+                                "pollutants": [
+                                    {"indexId": "PM2.5", "avg": "346", "Hourly_sub_index": "NA"},
+                                    {"indexId": "CO", "avg": "97", "Hourly_sub_index": "81"},
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+    parsed = parse_cpcb_rss_payload(sample_rss)
+    assert len(parsed) == 1
+    assert np.isclose(parsed[0]["pm2_5"], 179.1, atol=0.3)
+    assert parsed[0]["pm2_5_24h_subindex"] == 346.0
+    assert np.isclose(parsed[0]["co"], 1.612, atol=0.05)
 
 
 def test_urbanemissions_grid_schema_and_mass_conservation() -> None:

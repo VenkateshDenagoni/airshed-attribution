@@ -53,6 +53,114 @@ def filter_df_inside_india(
     return df[mask].copy()
 
 DEFAULT_CACHE_PATH = ROOT_DIR / "data" / "cache.sqlite"
+CPCB_ALL_INDIA_CACHE_KEY = "cpcb_live:all_india:v2"
+
+# Official CPCB National AQI breakpoints: (conc_lo, conc_hi, subindex_lo, subindex_hi)
+# Concentrations are in ug/m^3 for all species except CO (mg/m^3).
+CPCB_NAQI_BREAKPOINTS: dict[str, tuple[tuple[float, float, int, int], ...]] = {
+    "PM2.5": (
+        (0.0, 30.0, 0, 50),
+        (30.0, 60.0, 51, 100),
+        (60.0, 90.0, 101, 200),
+        (90.0, 120.0, 201, 300),
+        (120.0, 250.0, 301, 400),
+        (250.0, 500.0, 401, 500),
+    ),
+    "PM10": (
+        (0.0, 50.0, 0, 50),
+        (50.0, 100.0, 51, 100),
+        (100.0, 250.0, 101, 200),
+        (250.0, 350.0, 201, 300),
+        (350.0, 430.0, 301, 400),
+        (430.0, 600.0, 401, 500),
+    ),
+    "NO2": (
+        (0.0, 40.0, 0, 50),
+        (40.0, 80.0, 51, 100),
+        (80.0, 180.0, 101, 200),
+        (180.0, 280.0, 201, 300),
+        (280.0, 400.0, 301, 400),
+        (400.0, 800.0, 401, 500),
+    ),
+    "SO2": (
+        (0.0, 40.0, 0, 50),
+        (40.0, 80.0, 51, 100),
+        (80.0, 380.0, 101, 200),
+        (380.0, 800.0, 201, 300),
+        (800.0, 1600.0, 301, 400),
+        (1600.0, 2100.0, 401, 500),
+    ),
+    "CO": (
+        (0.0, 1.0, 0, 50),
+        (1.0, 2.0, 51, 100),
+        (2.0, 10.0, 101, 200),
+        (10.0, 17.0, 201, 300),
+        (17.0, 34.0, 301, 400),
+        (34.0, 46.0, 401, 500),
+    ),
+    "OZONE": (
+        (0.0, 50.0, 0, 50),
+        (50.0, 100.0, 51, 100),
+        (100.0, 168.0, 101, 200),
+        (168.0, 208.0, 201, 300),
+        (208.0, 748.0, 301, 400),
+        (748.0, 1000.0, 401, 500),
+    ),
+    "NH3": (
+        (0.0, 200.0, 0, 50),
+        (200.0, 400.0, 51, 100),
+        (400.0, 800.0, 101, 200),
+        (800.0, 1200.0, 201, 300),
+        (1200.0, 1800.0, 301, 400),
+        (1800.0, 2400.0, 401, 500),
+    ),
+}
+
+_POLLUTANT_ALIASES: dict[str, str] = {
+    "PM2.5": "PM2.5",
+    "PM2_5": "PM2.5",
+    "PM25": "PM2.5",
+    "PM10": "PM10",
+    "NO2": "NO2",
+    "SO2": "SO2",
+    "CO": "CO",
+    "O3": "OZONE",
+    "OZONE": "OZONE",
+    "NH3": "NH3",
+}
+
+
+def cpcb_subindex_to_conc(pollutant: str, subindex: float) -> float:
+    """Invert a CPCB IND-AQI sub-index [0..500+] to physical concentration (ug/m^3 or mg/m^3 CO)."""
+    key = _POLLUTANT_ALIASES.get(str(pollutant).strip().upper(), "")
+    table = CPCB_NAQI_BREAKPOINTS.get(key)
+    idx = float(subindex)
+    if table is None or idx <= 0.0:
+        return max(0.0, idx)
+    for seg_i, (c_lo, c_hi, i_lo, i_hi) in enumerate(table):
+        if seg_i > 0:
+            prev_c_hi, _, prev_i_hi = table[seg_i - 1][1], table[seg_i - 1][2], table[seg_i - 1][3]
+            if prev_i_hi < idx < i_lo:
+                return float(prev_c_hi)
+        if idx <= i_hi:
+            span_i = max(float(i_hi - i_lo), 1e-6)
+            return float(c_lo + ((idx - i_lo) / span_i) * (c_hi - c_lo))
+    c_lo, c_hi, i_lo, i_hi = table[-1]
+    return float(c_lo + ((idx - i_lo) / max(float(i_hi - i_lo), 1e-6)) * (c_hi - c_lo))
+
+
+def conc_to_cpcb_subindex(pollutant: str, conc: float) -> int:
+    """Convert physical concentration (ug/m^3 or mg/m^3 CO) to integer CPCB IND-AQI sub-index."""
+    key = _POLLUTANT_ALIASES.get(str(pollutant).strip().upper(), "")
+    table = CPCB_NAQI_BREAKPOINTS.get(key)
+    c = max(0.0, float(conc))
+    if table is None:
+        return round(c)
+    for c_lo, c_hi, i_lo, i_hi in table:
+        if c <= c_hi:
+            span_c = max(float(c_hi - c_lo), 1e-6)
+            return round(((i_hi - i_lo) / span_c) * (c - c_lo) + i_lo)
+    return 500
 
 CPCB_LIVE_URL = "https://airquality.cpcb.gov.in/caaqms/iit_rss_feed_with_coordinates"
 OPENMETEO_FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
@@ -288,13 +396,66 @@ def _parse_cpcb_timestamp_utc(ts_str: str | None) -> str | None:
     return dt_utc.isoformat()
 
 
+def parse_cpcb_rss_payload(raw: dict[str, Any]) -> list[dict[str, Any]]:
+    """Parse CPCB RSS JSON converting IND-AQI sub-indices to physical concentrations.
+
+    CPCB's ``iit_rss_feed_with_coordinates`` reports IND-AQI sub-indices [0..500]
+    in ``Hourly_sub_index`` and 24h/8h ``avg``. Prefer ``Hourly_sub_index`` when
+    present (falling back to ``avg``) and invert via ``cpcb_subindex_to_conc``.
+    """
+    stations: list[dict[str, Any]] = []
+    for state in raw.get("country", []):
+        state_name = state.get("stateId")
+        for city_obj in state.get("citiesInState", []):
+            city_name = city_obj.get("cityId")
+            for st in city_obj.get("stationsInCity", []):
+                lat = st.get("latitude")
+                lon = st.get("longitude")
+                if lat is None or lon is None:
+                    continue
+                concs: dict[str, float | None] = {}
+                pm25_24h_sub: float | None = None
+                for p in st.get("pollutants", []):
+                    idx_id = str(p.get("indexId") or "").strip().upper()
+                    hr_sub = _parse_float(p.get("Hourly_sub_index"))
+                    avg_sub = _parse_float(p.get("avg"))
+                    if idx_id == "PM2.5" and avg_sub is not None and avg_sub >= 0.0:
+                        pm25_24h_sub = round(avg_sub, 1)
+                    eff_sub = hr_sub if (hr_sub is not None and hr_sub >= 0.0) else avg_sub
+                    if eff_sub is not None and eff_sub >= 0.0:
+                        nd = 3 if idx_id == "CO" else 1
+                        concs[idx_id] = round(cpcb_subindex_to_conc(idx_id, eff_sub), nd)
+                    else:
+                        concs[idx_id] = None
+                stations.append(
+                    {
+                        "state": state_name,
+                        "city": city_name,
+                        "station_id": st.get("siteId"),
+                        "station_name": st.get("stationName"),
+                        "latitude": float(lat),
+                        "longitude": float(lon),
+                        "timestamp_utc": _parse_cpcb_timestamp_utc(st.get("lastUpdate")),
+                        "pm2_5": concs.get("PM2.5"),
+                        "pm10": concs.get("PM10"),
+                        "no2": concs.get("NO2"),
+                        "so2": concs.get("SO2"),
+                        "co": concs.get("CO"),
+                        "ozone": concs.get("OZONE"),
+                        "nh3": concs.get("NH3"),
+                        "pm2_5_24h_subindex": pm25_24h_sub,
+                    }
+                )
+    return stations
+
+
 async def fetch_live_cpcb_all_india(
     cache: SQLiteTTLCache | None = None,
     force_refresh: bool = False,
 ) -> list[dict[str, Any]]:
     """Fetch live CPCB readings across all ~569 stations in India (no API key needed)."""
     ttl_cache = cache or SQLiteTTLCache()
-    cache_key = "cpcb_live:all_india"
+    cache_key = CPCB_ALL_INDIA_CACHE_KEY
     if not force_refresh:
         cached = ttl_cache.get(cache_key)
         if cached is not None:
@@ -311,35 +472,7 @@ async def fetch_live_cpcb_all_india(
         else:
             raise
 
-    stations: list[dict[str, Any]] = []
-    for state in raw.get("country", []):
-        state_name = state.get("stateId")
-        for city_obj in state.get("citiesInState", []):
-            city_name = city_obj.get("cityId")
-            for st in city_obj.get("stationsInCity", []):
-                lat = st.get("latitude")
-                lon = st.get("longitude")
-                if lat is None or lon is None:
-                    continue
-                pols = {p["indexId"]: _parse_float(p.get("avg")) for p in st.get("pollutants", [])}
-                stations.append(
-                    {
-                        "state": state_name,
-                        "city": city_name,
-                        "station_id": st.get("siteId"),
-                        "station_name": st.get("stationName"),
-                        "latitude": float(lat),
-                        "longitude": float(lon),
-                        "timestamp_utc": _parse_cpcb_timestamp_utc(st.get("lastUpdate")),
-                        "pm2_5": pols.get("PM2.5"),
-                        "pm10": pols.get("PM10"),
-                        "no2": pols.get("NO2"),
-                        "so2": pols.get("SO2"),
-                        "co": pols.get("CO"),
-                        "ozone": pols.get("OZONE"),
-                        "nh3": pols.get("NH3"),
-                    }
-                )
+    stations = parse_cpcb_rss_payload(raw)
 
     ttl_cache.set(cache_key, stations)
     ttl_cache.record_live_history(stations)
@@ -535,7 +668,7 @@ async def fetch_openmeteo_air_quality(
     past_days: int = 1,
     cache: SQLiteTTLCache | None = None,
 ) -> list[dict[str, Any]]:
-    """Fetch free CAMS hourly PM2.5, dust, NO2, and SO2 at any coordinate (no API key)."""
+    """Fetch free CAMS hourly PM2.5, PM10, dust, NO2, SO2, O3, and CO (mg/m^3)."""
     ttl_cache = cache or SQLiteTTLCache()
     cache_key = f"openmeteo_aq:{lat:.2f}:{lon:.2f}:{past_days}"
     cached = ttl_cache.get(cache_key)
@@ -547,7 +680,7 @@ async def fetch_openmeteo_air_quality(
         "longitude": round(lon, 3),
         "past_days": past_days,
         "forecast_days": 1,
-        "hourly": "pm2_5,dust,nitrogen_dioxide,sulphur_dioxide",
+        "hourly": "pm2_5,pm10,dust,nitrogen_dioxide,sulphur_dioxide,ozone,carbon_monoxide",
         "timezone": "UTC",
     }
     async with httpx.AsyncClient(headers={"User-Agent": "airshed-attribution/0.1"}) as client:
@@ -557,21 +690,29 @@ async def fetch_openmeteo_air_quality(
     now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M")
 
     pm_arr = h.get("pm2_5", [])
+    pm10_arr = h.get("pm10", [])
     du_arr = h.get("dust", [])
     no_arr = h.get("nitrogen_dioxide", [])
     so_arr = h.get("sulphur_dioxide", [])
+    o3_arr = h.get("ozone", [])
+    co_arr = h.get("carbon_monoxide", [])
 
     rows: list[dict[str, Any]] = []
     for idx, ts in enumerate(times):
         if str(ts) > now_iso:
             break
+        co_ug = float(co_arr[idx] if idx < len(co_arr) and co_arr[idx] is not None else 550.0)
         rows.append(
             {
                 "timestamp_utc": f"{ts}:00+00:00",
                 "pm2_5": float(pm_arr[idx] if idx < len(pm_arr) and pm_arr[idx] is not None else 25.0),
+                "pm10": float(pm10_arr[idx] if idx < len(pm10_arr) and pm10_arr[idx] is not None else 52.0),
                 "dust": float(du_arr[idx] if idx < len(du_arr) and du_arr[idx] is not None else 5.0),
                 "no2": float(no_arr[idx] if idx < len(no_arr) and no_arr[idx] is not None else 12.0),
                 "so2": float(so_arr[idx] if idx < len(so_arr) and so_arr[idx] is not None else 6.0),
+                "o3": float(o3_arr[idx] if idx < len(o3_arr) and o3_arr[idx] is not None else 35.0),
+                # Open-Meteo returns CO in ug/m^3; divide by 1000 for CPCB mg/m^3 consistency
+                "co": round(co_ug / 1000.0, 3),
             }
         )
     tail_n = 28 if past_days <= 1 else 72

@@ -8,7 +8,7 @@ import logging
 import math
 import time
 from collections import OrderedDict
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +26,7 @@ from ml.config import (
     list_trained_cities,
 )
 from ml.ingestion.fetch_live import (
+    CPCB_ALL_INDIA_CACHE_KEY,
     SQLiteTTLCache,
     fetch_firms_recent,
     fetch_india_wind_and_cams_grid,
@@ -34,6 +35,7 @@ from ml.ingestion.fetch_live import (
     fetch_openmeteo_past_winds,
     fetch_openmeteo_spatial_grid,
     filter_df_inside_india,
+    parse_cpcb_rss_payload,
 )
 from ml.ingestion.load_priors import (
     SECTORS,
@@ -256,56 +258,11 @@ def _opt_round(val: Any, ndigits: int = 1) -> float | None:
 
 
 def _parse_local_cpcb_snapshot(snap_path: Path = CPCB_SNAPSHOT_PATH) -> list[dict[str, Any]]:
-    """Parse bundled All-India CPCB snapshot JSON when live endpoint times out."""
+    """Parse bundled All-India CPCB snapshot JSON via shared IND-AQI converter."""
     if not snap_path.exists():
         return []
     raw = json.loads(snap_path.read_text(encoding="utf-8"))
-    ist = timezone(timedelta(hours=5, minutes=30))
-    stations: list[dict[str, Any]] = []
-    for state in raw.get("country", []):
-        state_name = state.get("stateId")
-        for city_obj in state.get("citiesInState", []):
-            city_name = city_obj.get("cityId")
-            for st in city_obj.get("stationsInCity", []):
-                lat, lon = st.get("latitude"), st.get("longitude")
-                if lat is None or lon is None:
-                    continue
-                pols: dict[str, float | None] = {}
-                for p in st.get("pollutants", []):
-                    val_s = str(p.get("avg", "")).strip()
-                    if not val_s or val_s.upper() in {"NA", "NAN", "NULL", "-"}:
-                        pols[p["indexId"]] = None
-                    else:
-                        try:
-                            pols[p["indexId"]] = float(val_s)
-                        except ValueError:
-                            pols[p["indexId"]] = None
-                ts_iso = None
-                if st.get("lastUpdate"):
-                    try:
-                        dt = datetime.strptime(str(st["lastUpdate"]).strip(), "%d-%m-%Y %H:%M:%S")
-                        ts_iso = dt.replace(tzinfo=ist).astimezone(UTC).isoformat()
-                    except ValueError:
-                        ts_iso = None
-                stations.append(
-                    {
-                        "state": state_name,
-                        "city": city_name,
-                        "station_id": st.get("siteId"),
-                        "station_name": st.get("stationName"),
-                        "latitude": float(lat),
-                        "longitude": float(lon),
-                        "timestamp_utc": ts_iso,
-                        "pm2_5": pols.get("PM2.5"),
-                        "pm10": pols.get("PM10"),
-                        "no2": pols.get("NO2"),
-                        "so2": pols.get("SO2"),
-                        "co": pols.get("CO"),
-                        "ozone": pols.get("OZONE"),
-                        "nh3": pols.get("NH3"),
-                    }
-                )
-    return stations
+    return parse_cpcb_rss_payload(raw)
 
 
 class CityContext:
@@ -1300,13 +1257,13 @@ class AirshedEngine:
         return pd.DataFrame(rows)
 
     async def _acquire_all_india_stations(self, mode: str) -> list[dict[str, Any]]:
-        cached = self._ttl_cache.get("cpcb_live:all_india")
+        cached = self._ttl_cache.get(CPCB_ALL_INDIA_CACHE_KEY)
         if cached is not None:
             return cached
         if mode == "auto":
             snaps = _parse_local_cpcb_snapshot()
             if snaps:
-                self._ttl_cache.set("cpcb_live:all_india", snaps)
+                self._ttl_cache.set(CPCB_ALL_INDIA_CACHE_KEY, snaps)
             return snaps
         try:
             return await asyncio.wait_for(
@@ -1315,7 +1272,7 @@ class AirshedEngine:
         except (httpx.HTTPError, TimeoutError, json.JSONDecodeError, OSError):
             snaps = _parse_local_cpcb_snapshot()
             if snaps:
-                self._ttl_cache.set("cpcb_live:all_india", snaps)
+                self._ttl_cache.set(CPCB_ALL_INDIA_CACHE_KEY, snaps)
             return snaps
 
     async def _acquire_point_env(
@@ -1944,7 +1901,7 @@ class AirshedEngine:
             )
         else:
             if scope_slug is None and city is None:
-                all_in = self._ttl_cache.get("cpcb_live:all_india") or _parse_local_cpcb_snapshot()
+                all_in = self._ttl_cache.get(CPCB_ALL_INDIA_CACHE_KEY) or _parse_local_cpcb_snapshot()
                 hours_ago_req = 0
                 if timestamp_utc:
                     ts_req_dt = pd.to_datetime(timestamp_utc, utc=True).floor("h")
@@ -2162,7 +2119,7 @@ class AirshedEngine:
             )
 
         # Merge cached live status / repaired flags onto city stations when available
-        live_all = self._ttl_cache.get("cpcb_live:all_india") or []
+        live_all = self._ttl_cache.get(CPCB_ALL_INDIA_CACHE_KEY) or []
         city_live = [
             r for r in live_all if ctx.cfg.cpcb_city_query in str(r.get("city", "")).lower()
         ]
@@ -2220,7 +2177,7 @@ class AirshedEngine:
         """Return All-India live CPCB (~573), repaired flags, CAMS grid, wind grid, & FIRMS."""
         raw_stations: list[dict[str, Any]] = []
         if not force_refresh:
-            cached = self._ttl_cache.get("cpcb_live:all_india")
+            cached = self._ttl_cache.get(CPCB_ALL_INDIA_CACHE_KEY)
             if cached is not None:
                 raw_stations = cached
 
@@ -2234,7 +2191,7 @@ class AirshedEngine:
                 logger.warning("Falling back to local All-India CPCB snapshot (%s)", exc)
                 raw_stations = _parse_local_cpcb_snapshot()
                 if raw_stations:
-                    self._ttl_cache.set("cpcb_live:all_india", raw_stations)
+                    self._ttl_cache.set(CPCB_ALL_INDIA_CACHE_KEY, raw_stations)
 
         env_grid = self._ttl_cache.get("india_env_grid:6x6")
         if env_grid is None and force_refresh:
